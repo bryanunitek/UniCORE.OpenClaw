@@ -18,7 +18,6 @@ import {
   registerActiveCronTaskRun,
   trackActiveCronTaskRunSettlement,
 } from "./active-run-cancellation.js";
-import { isDeferredCronAdmission } from "./admission-deferred.js";
 import {
   createCronAgentWatchdog,
   CRON_AGENT_SETUP_WATCHDOG_MS,
@@ -78,7 +77,8 @@ async function deliverPrimaryWebhook(
   if (
     plan.mode !== "webhook" ||
     result.triggerEval?.fired === false ||
-    isDeferredCronAdmission(job, result)
+    // A run that never started has status text, not output, even after a fired trigger.
+    (result.status !== "error" && result.executionStarted === false)
   ) {
     return result;
   }
@@ -440,14 +440,20 @@ async function executeJobCoreWithTimeoutUnfinalized(
     try {
       const first = await Promise.race([runPromise, timeout.promise, operatorCancellation.promise]);
       if (first === operatorCancellationMarker) {
-        return await createInterruptionOutcome(
-          "cancelled",
-          watchdog?.activeExecution() ?? untimedExecution,
-        );
+        return {
+          ...(await createInterruptionOutcome(
+            "cancelled",
+            watchdog?.activeExecution() ?? untimedExecution,
+          )),
+          executionSettlement: runPromise,
+        };
       }
       return "status" in first
         ? first
-        : await createInterruptionOutcome(first, watchdog?.activeExecution(), watchdog);
+        : {
+            ...(await createInterruptionOutcome(first, watchdog?.activeExecution(), watchdog)),
+            executionSettlement: runPromise,
+          };
     } finally {
       watchdog?.dispose();
     }

@@ -1645,10 +1645,19 @@ resolve_node_package_engine() {
             engine="${BASH_REMATCH[1]}"
         fi
     else
+        # Missing npm is a bootstrap state, not evidence that the beta tag is absent.
+        if ! command -v npm >/dev/null 2>&1; then
+            return 0
+        fi
         # Consume --beta here so admission and installation use the same selected target.
         if [[ "$USE_BETA" == 1 ]]; then
             OPENCLAW_VERSION="$(bounded_probe_output 'beta tag' resolve_beta_version || true)"
-            OPENCLAW_VERSION="${OPENCLAW_VERSION:-latest}"
+            if [[ -n "$OPENCLAW_VERSION" ]]; then
+                ui_info "Beta tag detected (${OPENCLAW_VERSION})"
+            else
+                OPENCLAW_VERSION=latest
+                ui_warn "Could not resolve beta tag; using latest"
+            fi
             USE_BETA=0
         fi
         if can_resolve_registry_package_version "$OPENCLAW_VERSION"; then
@@ -1683,21 +1692,26 @@ node_binary_is_supported() {
 
 ensure_node() {
     load_nvm_for_node_detection || return 1
-    resolve_node_package_engine "$@"
-    if ! node_binary_is_supported node; then
-        use_supported_nvm_node || promote_supported_node_binary || true
-    fi
-    if ! check_node; then
-        if [[ "${NVM_DETECTED:-0}" == "1" ]]; then
-            install_node_with_existing_nvm || return 1
-        else
-            install_homebrew || return $?
-            install_node || return 1
+    local phase
+    for phase in bootstrap target; do
+        # Cold npm installs need a conservative runtime before target metadata is available.
+        if [[ "$phase" == bootstrap ]] && { [[ "$INSTALL_METHOD" != npm ]] || command -v npm >/dev/null 2>&1; }; then
+            continue
         fi
-    fi
-    if ! ensure_default_node_active_shell; then
-        return 1
-    fi
+        resolve_node_package_engine "$@"
+        if ! node_binary_is_supported node; then
+            use_supported_nvm_node || promote_supported_node_binary || true
+        fi
+        if ! check_node; then
+            if [[ "${NVM_DETECTED:-0}" == "1" ]]; then
+                install_node_with_existing_nvm || return 1
+            else
+                install_homebrew || return $?
+                install_node || return 1
+            fi
+        fi
+        ensure_default_node_active_shell || return 1
+    done
 }
 
 prepend_path_dir() {
@@ -2413,8 +2427,8 @@ fix_npm_permissions() {
     ui_warn "npm global prefix is not writable: ${npm_prefix}"
     ui_warn "The installer will switch npm's user prefix to ${HOME}/.npm-global; npm normally writes that setting to ~/.npmrc."
     ui_info "Configuring npm for user-local installs"
-    mkdir -p "$HOME/.npm-global"
-    npm config set prefix "$HOME/.npm-global" < /dev/null
+    mkdir -p "$HOME/.npm-global" || return 1
+    npm config set prefix "$HOME/.npm-global" < /dev/null || return 1
     ui_warn "Avoid sudo npm i -g for future OpenClaw updates; use npm i -g openclaw@latest so npm keeps using this user prefix instead of a different global prefix."
 
     persist_shell_path_prepend "$HOME/.npm-global/bin" "\$HOME/.npm-global/bin" || true
@@ -3088,18 +3102,6 @@ resolve_package_install_spec() {
 
 install_openclaw() {
     local package_name="openclaw"
-    if [[ "$USE_BETA" == "1" ]]; then
-        local beta_version=""
-        beta_version="$(resolve_beta_version || true)"
-        if [[ -n "$beta_version" ]]; then
-            OPENCLAW_VERSION="$beta_version"
-            ui_info "Beta tag detected (${beta_version})"
-        else
-            OPENCLAW_VERSION="latest"
-            ui_info "No beta tag found; using latest"
-        fi
-    fi
-
     if [[ -z "${OPENCLAW_VERSION}" ]]; then
         OPENCLAW_VERSION="latest"
     fi
@@ -3422,7 +3424,7 @@ retire_git_wrapper_after_npm_install() {
     ui_success "Previous git wrapper retired"
 }
 
-# These metadata documents contain only objects and unescaped ASCII strings.
+# Metadata uses objects, unescaped ASCII strings, and boolean values.
 # Reject other JSON forms and duplicate keys instead of guessing their meaning.
 bun_metadata_string() {
     LC_ALL=C awk -v wanted="$2" '
@@ -3433,9 +3435,13 @@ bun_metadata_string() {
             if (match(json, /^[ \t\r\n]+/)) { json=substr(json,RLENGTH+1); continue }
             if (done) fail()
             quoted=match(json, /^"[A-Za-z0-9_.+\/-]*"/)
+            boolean=!quoted && match(json, /^(true|false)/)
             token=quoted ? substr(json,2,RLENGTH-2) : substr(json,1,1)
-            json=substr(json,quoted ? RLENGTH+1 : 2)
-            if (quoted) {
+            json=substr(json,(quoted || boolean) ? RLENGTH+1 : 2)
+            if (boolean) {
+                if (!depth || state[depth]!="value") fail()
+                state[depth]="end"
+            } else if (quoted) {
                 if (!depth) fail()
                 if (state[depth]=="first" || state[depth]=="key") {
                     if (token ~ /\// || seen[path[depth] "/" token]++) fail()
@@ -3933,18 +3939,6 @@ main() {
     OPENCLAW_BIN="$(resolve_installed_openclaw_bin || true)"
     warn_duplicate_openclaw_global_installs || true
 
-    # PATH warning: installs can succeed while the user's login shell still lacks npm's global bin dir.
-    local npm_bin=""
-    npm_bin="$(npm_global_bin_dir || true)"
-    if [[ "$INSTALL_METHOD" == "npm" ]]; then
-        warn_shell_path_missing_dir "$npm_bin" "npm global bin dir"
-    fi
-    if [[ "$INSTALL_METHOD" == "git" ]]; then
-        if [[ -x "$HOME/.local/bin/openclaw" ]]; then
-            warn_shell_path_missing_dir "$HOME/.local/bin" "user-local bin dir (~/.local/bin)"
-        fi
-    fi
-
     local config_present=false defer_success=false
     if has_openclaw_config; then
         config_present=true
@@ -4027,15 +4021,34 @@ main() {
         return 1
     fi
 
+    # Keep caller-shell setup separate from PATH changes in this child process.
+    local shell_bin="" shell_bin_label=""
+    if [[ "$INSTALL_METHOD" == "npm" ]]; then
+        shell_bin="$(npm_global_bin_dir || true)"
+        shell_bin_label="npm global bin dir"
+    elif [[ -x "$HOME/.local/bin/openclaw" ]]; then
+        shell_bin="$HOME/.local/bin"
+        shell_bin_label="user-local bin dir (~/.local/bin)"
+    fi
+    local shell_setup_needed=false
+    if [[ -n "$shell_bin" ]] && ! path_has_dir "$ORIGINAL_PATH" "$shell_bin"; then
+        shell_setup_needed=true
+    fi
+
     local installed_version=""
     installed_version="$(resolve_openclaw_version)"
     echo ""
-    if [[ -n "$installed_version" ]]; then
+    if [[ "$shell_setup_needed" == "true" ]]; then
+        ui_warn "Installed; one shell setup step remains${installed_version:+ (${installed_version})}"
+    elif [[ -n "$installed_version" ]]; then
         ui_celebrate "🦞 OpenClaw installed successfully (${installed_version})!"
     else
         ui_celebrate "🦞 OpenClaw installed successfully!"
     fi
-    if [[ "$is_upgrade" == "true" ]]; then
+    if [[ "$shell_setup_needed" == "true" ]]; then
+        echo "  A piped installer cannot change its parent shell environment."
+        warn_shell_path_missing_dir "$shell_bin" "$shell_bin_label"
+    elif [[ "$is_upgrade" == "true" ]]; then
         ui_info "Upgrade complete"
     else
         local completion_messages=(

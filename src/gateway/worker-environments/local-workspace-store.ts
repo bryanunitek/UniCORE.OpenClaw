@@ -14,12 +14,12 @@ import {
 import type { SqliteWorkerOperationSettlement } from "../../infra/sqlite-worker-operation-settlement.js";
 import { executeExistingOpenClawStateRead } from "../../state/openclaw-state-db-readonly.js";
 import { withOpenClawStateLeasesWorkerAdmission } from "../../state/openclaw-state-lease-worker-owner.js";
-import { withOpenClawStateLeaseAsync } from "../../state/openclaw-state-lease.js";
 import { runOpenClawStateWorkerOperation } from "../../state/openclaw-state-worker-store.js";
 import {
   localWorkspaceDigestBytes,
   prepareLocalWorkspaceSourcePathSet,
 } from "./local-workspace-cas.js";
+import { withLocalWorkspaceLease } from "./local-workspace-lease.js";
 import type {
   LocalWorkspaceBaselineDocument,
   LocalWorkspaceManifestAction,
@@ -66,6 +66,7 @@ export type LocalWorkspaceStore = {
     patch: Extract<LocalWorkspaceMutation, { kind: "update" }>["patch"],
     authority?: WorktreeWorkerAuthority,
     manifest?: LocalWorkspaceManifestMutation | LocalWorkspaceBaselineDocument,
+    publicationPack?: Uint8Array<ArrayBuffer>,
   ) => Promise<LocalWorkspaceProjection>;
   accept: (
     prepared: LocalWorkspacePreparedUpdate,
@@ -95,15 +96,10 @@ export function withLocalWorkspaceStore<T>(
     throw new Error("Local workspace lease belongs to another database");
   }
   return withWorktreeRunEnd(env, () =>
-    withOpenClawStateLeaseAsync(
+    withLocalWorkspaceLease(
       {
-        scope: "workspace.local-reconciliation",
-        key: params.worktreeId,
-        leaseMs: 60_000,
-        waitMs: 600_000,
+        worktreeId: params.worktreeId,
         signal: params.signal,
-        leaseLabel: "local sandbox workspace",
-        operationLabel: "workspace.local-reconciliation",
       },
       context,
       (lease) => {
@@ -194,6 +190,7 @@ export function withLocalWorkspaceStore<T>(
                 const mutate = async (
                   mutation: LocalWorkspaceMutation,
                   guard: WorktreeWorkerAuthority = params.workerAuthority ?? {},
+                  publicationPack?: Uint8Array<ArrayBuffer>,
                 ) => {
                   assertCurrent();
                   if (mutation.kind === "update" && mutation.manifest) {
@@ -233,6 +230,12 @@ export function withLocalWorkspaceStore<T>(
                       };
                     }
                   }
+                  if (publicationPack && wireMutation.kind === "update") {
+                    wireMutation = {
+                      ...wireMutation,
+                      patch: { ...wireMutation.patch, journal_pack: undefined },
+                    };
+                  }
                   let pending:
                     | {
                         mutation: LocalWorkspaceMutation;
@@ -268,16 +271,21 @@ export function withLocalWorkspaceStore<T>(
                         runOpenClawStateWorkerOperation(
                           context,
                           (scope) =>
-                            scope.execute({
-                              type: "localWorkspace.mutate",
-                              input: {
-                                id: params.worktreeId,
-                                mutation: wireMutation!,
-                                preparationEpoch,
-                                predicates,
-                                leases: write.identities,
+                            scope.execute(
+                              {
+                                type: "localWorkspace.mutate",
+                                input: {
+                                  id: params.worktreeId,
+                                  mutation: wireMutation!,
+                                  preparationEpoch,
+                                  predicates,
+                                  leases: write.identities,
+                                },
                               },
-                            }),
+                              publicationPack
+                                ? { transferredInput: { journalPack: publicationPack } }
+                                : undefined,
+                            ),
                           {
                             assertCurrent: assertWrite,
                             createAdmission(operation) {
@@ -402,7 +410,7 @@ export function withLocalWorkspaceStore<T>(
                     await mutate({ kind: "create", row: value }, guard);
                     return row!;
                   },
-                  update: async (previous, patch, guard, manifest) => {
+                  update: async (previous, patch, guard, manifest, publicationPack) => {
                     if (previous.worktree_id !== params.worktreeId) {
                       throw new Error("Local workspace binding changed");
                     }
@@ -430,6 +438,7 @@ export function withLocalWorkspaceStore<T>(
                       await mutate(
                         { kind: "update", revision: previous.revision, patch, manifest },
                         guard,
+                        publicationPack,
                       );
                     }
                     return row!;

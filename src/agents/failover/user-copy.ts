@@ -19,6 +19,9 @@ import { ERROR_DETAILS_HINT, ERROR_PREFIX_RE } from "./assistant-request-failure
 import { classifyFailoverReasonCore } from "./classify-core.js";
 import {
   AUTH_PROFILE_COOLDOWN_ERROR_CODE,
+  CLI_LIVE_SESSION_HOST_MEMORY_ERROR_CODE,
+  MODEL_CHAT_REJECTED_CODE,
+  MODEL_CHAT_REJECTED_TEXT,
   type CliTimeoutContext,
   type FallbackAttemptRecord,
 } from "./error.js";
@@ -44,13 +47,17 @@ export const OAUTH_REFRESH_CONTENTION_USER_TEXT =
 const SELECTED_AUTH_PROFILE_UNAVAILABLE_USER_TEXT =
   "This saved login isn't available. Choose another login under Models in the Control UI or run `openclaw configure`.";
 export const renderFailoverCodeUserCopy = (code: unknown): string | undefined =>
-  code === "selected_auth_profile_unavailable"
-    ? SELECTED_AUTH_PROFILE_UNAVAILABLE_USER_TEXT
-    : code === AUTH_PROFILE_COOLDOWN_ERROR_CODE
-      ? RATE_LIMIT_ERROR_USER_MESSAGE
-      : code === "refresh_contention"
-        ? OAUTH_REFRESH_CONTENTION_USER_TEXT
-        : undefined;
+  code === MODEL_CHAT_REJECTED_CODE
+    ? MODEL_CHAT_REJECTED_TEXT
+    : code === "selected_auth_profile_unavailable"
+      ? SELECTED_AUTH_PROFILE_UNAVAILABLE_USER_TEXT
+      : code === AUTH_PROFILE_COOLDOWN_ERROR_CODE
+        ? RATE_LIMIT_ERROR_USER_MESSAGE
+        : code === "refresh_contention"
+          ? OAUTH_REFRESH_CONTENTION_USER_TEXT
+          : code === CLI_LIVE_SESSION_HOST_MEMORY_ERROR_CODE
+            ? "⚠️ This host is low on memory, so it could not start another session. Try again after active conversations finish."
+            : undefined;
 const MODEL_CAPACITY_ERROR_USER_MESSAGE =
   "⚠️ Selected model is at capacity. Try a different model, or wait and retry.";
 const OVERLOADED_ERROR_USER_MESSAGE =
@@ -405,6 +412,13 @@ export function renderRateLimitReplyCopy(params: {
   sanitizeText?: (text: string) => string;
 }): string {
   const attempts = params.attempts ?? [];
+  // Host-authored failures keep their own copy; cooldown copy below adds expiry detail.
+  const code = params.code ?? attempts.at(-1)?.code;
+  const codeCopy =
+    code === AUTH_PROFILE_COOLDOWN_ERROR_CODE ? undefined : renderFailoverCodeUserCopy(code);
+  if (codeCopy) {
+    return codeCopy;
+  }
   // Local cooldown diagnostics name the operator's saved login; only provider text becomes copy.
   const providerMessage = params.code === AUTH_PROFILE_COOLDOWN_ERROR_CODE ? "" : params.message;
   if (params.reason === "rate_limit") {

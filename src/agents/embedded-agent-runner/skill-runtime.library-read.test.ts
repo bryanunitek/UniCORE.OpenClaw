@@ -348,6 +348,7 @@ describe("manual library resources through embedded and host-bound reads", () =>
           { sessionId: "manual-parent-id", updatedAt: Date.now(), skillLibrarySelections: pins },
         );
         const child = await createInitialSubagentSession({
+          projectRequester: { kind: "internal" },
           cfg: config,
           requesterAgentId: "main",
           targetAgentId: "main",
@@ -430,10 +431,10 @@ describe("manual library resources through embedded and host-bound reads", () =>
           await expect(read.execute("symlink-escape", { path: escapeLink })).rejects.toThrow(
             /symlink|sandbox|outside|escape/i,
           );
-          // The existing regular-file reader rejects final symlinks, even within an allowed root.
-          await expect(read.execute("contained-link", { path: containedLink })).rejects.toThrow(
-            /regular file/i,
-          );
+          // Final symlinks are rejected even within an allowed root; the code is the stable contract.
+          await expect(
+            read.execute("contained-link", { path: containedLink }),
+          ).rejects.toMatchObject({ code: "symlink" });
         }
         if (toolOwner !== "embedded") {
           hosts[0]!.closeHost();

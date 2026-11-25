@@ -6,6 +6,7 @@ import {
   tryResolveLegacyCompatibilityAgentId,
 } from "../agents/agent-scope-config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { collectNestedErrorCandidates } from "../infra/error-graph-internal.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { runWithSqliteDatabaseAdmissionTurn } from "../infra/sqlite-database-admission-turn.js";
@@ -20,6 +21,7 @@ import { normalizeAgentId } from "../routing/session-key.js";
 import { sessionChanges } from "../sessions/session-row-changes.js";
 import { isReservedSystemAgentId } from "../system-agent/agent-id.js";
 import { resolveAgentCreationClaimAgentId } from "./agent-creation-claim.js";
+import { AgentDatabaseStartupPublicationError } from "./agent-database-admission-error.js";
 import { isSameOpenClawAgentDatabasePath } from "./openclaw-agent-db.paths.js";
 import { openClawStateDatabaseCache } from "./openclaw-state-db-cache.js";
 import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
@@ -100,8 +102,17 @@ const preparation = new AsyncLocalStorage<{
   access: "read" | "write";
   active: boolean;
   assertCurrent: () => void;
+  signal?: AbortSignal;
   workers: AsyncDisposableStack;
 }>();
+
+/**
+ * Background work that a preparation started (such as model discovery) writes later as an
+ * ordinary caller: refused while admission is pending, admitted once the database is.
+ */
+export function runOutsideAgentDatabasePreparation<T>(run: () => T): T {
+  return preparation.exit(run);
+}
 
 /** Startup owns isolated native workers until preparation settles, including failed admission. */
 export function retainAgentDatabaseStartupWorker(
@@ -118,7 +129,8 @@ export function retainAgentDatabaseStartupWorker(
     return false;
   }
   scope.assertCurrent();
-  scope.workers.defer(close);
+  // Native owners retain closing generations; shutdown only stops this admission's wait.
+  scope.workers.defer(() => racePromiseWithAbortSignal(close(), scope.signal));
   return true;
 }
 
@@ -138,6 +150,7 @@ export function createAgentDatabaseInspectionRefusal(params: {
     (error) => error instanceof Error && error.name === "DataCloneError",
   );
   const locked = !params.pending && isSqliteLockError(params.cause);
+  const publicationFailure = params.cause instanceof AgentDatabaseStartupPublicationError;
   const refusal: AgentDatabaseAdmissionRefusal = {
     agentId: params.agentId,
     paths: params.paths,
@@ -149,9 +162,11 @@ export function createAgentDatabaseInspectionRefusal(params: {
         ? "Free space in the reported snapshot cache, then retry the update. This candidate snapshot failure does not require repairing the serving database."
         : serializationFailure
           ? "A worker request could not be serialized. Update OpenClaw and restart the Gateway; repeating database migration will not repair this request."
-          : params.pending
-            ? 'Sessions remain unavailable until background inspection and preparation finish. If they cannot complete, stop the Gateway, run "openclaw doctor --fix", and restart.'
-            : `Sessions remain unavailable. ${formatAgentDatabaseCorruptionRepairHint(params.agentId, params.cause) ?? 'Stop the Gateway, run "openclaw doctor --fix" to inspect and repair this agent database, and restart.'}`,
+          : publicationFailure
+            ? "Sessions remain unavailable because newer config or plugin changes kept replacing this agent's runtime preparation. Restart the Gateway to retry admission. This failure does not require database repair."
+            : params.pending
+              ? 'Sessions remain unavailable until background inspection and preparation finish. If they cannot complete, stop the Gateway, run "openclaw doctor --fix", and restart.'
+              : `Sessions remain unavailable. ${formatAgentDatabaseCorruptionRepairHint(params.agentId, params.cause) ?? 'Stop the Gateway, run "openclaw doctor --fix" to inspect and repair this agent database, and restart.'}`,
   };
   refusalCauses.set(refusal, params.cause);
   return refusal;
@@ -412,10 +427,21 @@ export function readAgentDatabaseReadAdmissionRefusal(
   agentId: string,
   options: AdmissionOptions = {},
 ): AgentDatabaseAdmissionRefusal | undefined {
-  const key = stateKey(options);
+  return readSelectedAgentDatabaseReadAdmissionRefusal(
+    stateKey(options),
+    normalizeAgentId(agentId),
+    agentId,
+  );
+}
+
+function readSelectedAgentDatabaseReadAdmissionRefusal(
+  key: string,
+  normalizedAgentId: string,
+  agentId: string,
+): AgentDatabaseAdmissionRefusal | undefined {
   const refusal = readSelectedAgentDatabaseAdmissionRefusal(
     key,
-    normalizeAgentId(agentId),
+    normalizedAgentId,
     agentId,
     "read",
   );
@@ -548,7 +574,7 @@ function readSelectedAgentDatabaseAdmissionRefusal(
 /** Preparation borrows only its own pending admission; public callers remain refused. */
 export async function preparePendingAgentDatabase(
   refusal: AgentDatabaseAdmissionRefusal,
-  options: AdmissionOptions & { assertCurrent: () => void },
+  options: AdmissionOptions & { assertCurrent: () => void; signal?: AbortSignal },
   run: () => Promise<void>,
 ): Promise<void> {
   await withPendingAgentDatabasePreparation(refusal, options, "write", run);
@@ -566,7 +592,7 @@ export async function preparePendingAgentDatabaseRead(
 
 async function withPendingAgentDatabasePreparation(
   refusal: AgentDatabaseAdmissionRefusal,
-  options: AdmissionOptions & { assertCurrent: () => void },
+  options: AdmissionOptions & { assertCurrent: () => void; signal?: AbortSignal },
   access: "read" | "write",
   run: () => Promise<void>,
 ): Promise<void> {
@@ -587,6 +613,7 @@ async function withPendingAgentDatabasePreparation(
     assertCurrent,
     access,
     active: true,
+    signal: options.signal,
     workers: new AsyncDisposableStack(),
   };
   try {
@@ -659,12 +686,15 @@ export function assertAgentDatabaseAdmitted(agentId: string, options: AdmissionO
 /** Capture only the selector; refusal decisions and the caller's preparation remain live. */
 export function captureAgentDatabaseAdmission(
   agentId: string,
-  options: AdmissionOptions = {},
+  options: AdmissionOptions & { access?: "read" | "write" } = {},
 ): () => void {
   const key = stateKey(options);
   const normalizedAgentId = normalizeAgentId(agentId);
+  const readOnly = options.access === "read";
   return () => {
-    const refusal = readSelectedAgentDatabaseAdmissionRefusal(key, normalizedAgentId, agentId);
+    const refusal = readOnly
+      ? readSelectedAgentDatabaseReadAdmissionRefusal(key, normalizedAgentId, agentId)
+      : readSelectedAgentDatabaseAdmissionRefusal(key, normalizedAgentId, agentId);
     if (refusal) {
       throw new AgentDatabaseAdmissionError(refusal);
     }

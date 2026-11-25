@@ -42,6 +42,8 @@ All three accept Node **24.16.0+ on 24.x or 26.1.0+** (24.22.1+/26.12.1+ strongl
 
 For npm installs, `install.sh` and `install.ps1` query the selected package’s `engines.node` before accepting an existing runtime. A runtime that does not satisfy the target release is upgraded through the normal Node provisioning path. The lookup has a bounded timeout; if npm or package metadata is unavailable, the installers use the conservative Node 24.22.1 / 26.12.1 floor required by the published default releases. The SQLite capability checks still apply. For git installs, they read `engines.node` from the selected checkout after clone/update and before selecting Node and bootstrapping pnpm. This retains a compatible runtime for main while respecting stricter engine requirements in older refs.
 
+On a fresh host, the installers provision Node/npm first, then query the requested package's engine requirement before installing it. `install.sh --beta` preserves the beta request through that bootstrap, selects the beta once npm is available, and checks that beta's engines. If the beta tag cannot be resolved after npm is available, it falls back to `latest` with a warning.
+
 On macOS, a failed Homebrew bootstrap stops `install.sh` before Node provisioning. Quiet and verbose modes preserve the bootstrap's exit status and error output; neither reports Homebrew success after a failure.
 
 Before changing packages, every installer checks the exact npm executable it will use. npm 11.15 and earlier installs normally; npm 11.16 and later, including npm 12, receives `--allow-scripts` for only the npm-resolved OpenClaw candidate identity. An unreadable npm version stops before package mutation. A remaining `.openclaw-lifecycle-pending` marker or legacy `dist/openclaw-install-guard` makes the install fail instead of reporting a lifecycle-skipped package as successful.
@@ -171,6 +173,7 @@ checks also default to five minutes.
   </Step>
   <Step title="Post-install tasks">
     - Resolves the just-installed `openclaw` binary for follow-up commands
+    - If its bin directory was missing from the caller's original `PATH`, the final summary keeps the shell setup step visible, prints a shell-specific PATH repair, and uses the quoted executable path for immediate commands. A piped installer cannot change its parent shell's environment.
     - npm-prefix and daemon-status checks use a default five-second timeout; completed checks return without waiting for that deadline.
     - For an unconfigured install, starts onboarding before doctor or gateway checks. With `--no-onboard` or no TTY, it prints the command to finish setup later.
     - For a configured install, refreshes and restarts a loaded gateway service best-effort and runs repair Doctor. Upgrade repair failures are fatal; plugin update failures remain warnings.
@@ -380,6 +383,8 @@ Designed for environments where you want everything under a local prefix
 installs on macOS/Linux/WSL. FreeBSD uses the npm method. FreeBSD and Alpine use
 system Node packages.
 </Info>
+
+Quote `--prefix` and `--git-dir` values containing spaces or shell characters when invoking the installer. The generated launcher preserves those literal paths when called from another working directory.
 
 ### Flow (install-cli.sh)
 

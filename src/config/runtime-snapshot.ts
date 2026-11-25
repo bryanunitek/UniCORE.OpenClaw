@@ -18,6 +18,7 @@ import {
   captureRuntimeConfigWithSource,
   type CapturedRuntimeConfigRead,
   getRuntimeConfigCapture,
+  recordPublishedRuntimeConfigSource,
 } from "./runtime-config-capture-state.js";
 import { runtimeConfigPublication } from "./runtime-config-publication.js";
 import { configSnapshotsMatch } from "./runtime-config-snapshot-match.js";
@@ -239,13 +240,14 @@ function publishRuntimeConfigSnapshot(
   // SDK setters also accept opaque values; only proven plain revisions capture eagerly.
   const captured =
     configFact.value && sourceFact.value
-      ? captureRuntimeConfigWithSource(config, sourceConfig ?? config)
+      ? captureRuntimeConfigWithSource(config, sourceConfig ?? config, true)
       : null;
   prepareRuntimePluginsConfig(config);
   clearExecutablePathCache();
   runtimeConfigSnapshot = config;
   runtimeConfigCapturedSnapshot = captured;
   runtimeConfigSourceSnapshot = sourceConfig ?? null;
+  recordPublishedRuntimeConfigSource(config, sourceConfig ?? config);
   runtimeConfigSnapshotMetadata = metadata;
   if (
     runtimeModelConfigCacheKey === null ||
@@ -460,8 +462,10 @@ export function selectLiveRuntimeConfig(inputConfig?: OpenClawConfig): OpenClawC
 
 /** Bind a retained consumer to its current runtime owner while preserving scoped configs. */
 export function createRuntimeConfigReader(inputConfig: OpenClawConfig): () => OpenClawConfig {
-  const origin = getRuntimeConfigCapture(inputConfig)?.origin ?? inputConfig;
+  const captured = getRuntimeConfigCapture(inputConfig);
+  const origin = captured?.origin ?? inputConfig;
   const followsRuntimeConfig =
+    captured?.runtimeOwned === true ||
     runtimeConfigSnapshot === origin ||
     (runtimeConfigSourceSnapshot !== null &&
       configSnapshotsMatch(inputConfig, runtimeConfigSourceSnapshot)) ||

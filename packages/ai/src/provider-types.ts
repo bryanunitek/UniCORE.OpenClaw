@@ -3,6 +3,8 @@ export type * from "./types.js";
 
 export const PROVIDER_CONTEXT_HANDOFF: unique symbol = Symbol("providerContextHandoff");
 export const PROVIDER_MODEL_INPUT: unique symbol = Symbol("providerModelInput");
+/** Callable tools deliberately left out of the request's tool list (Tool Search directory). */
+export const PROVIDER_DEFERRED_TOOL_NAMES: unique symbol = Symbol("providerDeferredToolNames");
 
 export type VideoContent = Omit<Llm.ImageContent, "type"> & { type: "video" };
 export type MediaContent = Llm.ImageContent | VideoContent;
@@ -10,7 +12,10 @@ export type ModelInputContent = Llm.TextContent | MediaContent;
 export type ProviderUserMessage = Omit<Llm.UserMessage, "content"> & {
   content: string | ModelInputContent[];
 };
-export type ProviderMessage = ProviderUserMessage | Llm.AssistantMessage | Llm.ToolResultMessage;
+export type ProviderMessage =
+  | ProviderUserMessage
+  | Llm.AssistantHistoryMessage
+  | Llm.ToolResultMessage;
 export type ProviderContext = Omit<Llm.Context, "messages"> & { messages: ProviderMessage[] };
 export type ProviderModel<TApi extends Llm.Api = Llm.Api> = Omit<Llm.Model<TApi>, "input"> & {
   input: ModelInputContent["type"][];
@@ -19,6 +24,7 @@ export type ProviderContextHandoff = () => Promise<ProviderContext>;
 export type ProviderStreamOptions = Llm.StreamOptions & {
   [PROVIDER_CONTEXT_HANDOFF]?: ProviderContextHandoff;
   [PROVIDER_MODEL_INPUT]?: ProviderModel["input"];
+  [PROVIDER_DEFERRED_TOOL_NAMES]?: ReadonlySet<string>;
 };
 export type ProviderStreamFunction<
   TApi extends Llm.Api = Llm.Api,

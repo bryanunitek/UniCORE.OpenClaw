@@ -29,10 +29,7 @@ import {
   projectSessionSharingEntry,
   retainPreparedSessionGenerationFacts,
 } from "./session-accessor.sqlite-entry-cache.js";
-import type {
-  SessionEntryCreationOperation,
-  SessionSharingEntry,
-} from "./session-accessor.sqlite-entry-cache.types.js";
+import type { SessionEntryCreationOperation } from "./session-accessor.sqlite-entry-cache.types.js";
 import { readSessionEntryGenerationInDatabase } from "./session-accessor.sqlite-entry-read.js";
 import { captureSessionActorStorageOwner } from "./session-actor-storage-binding.js";
 import {
@@ -84,9 +81,7 @@ async function prepareSessionGenerationLease(
 ): Promise<{
   assertCurrent: SessionSourceAssertion;
   assertDeliveryCurrent: () => void;
-  readSessionSettings: () =>
-    | Readonly<Pick<SessionSharingEntry, "permissionMode" | "toolOverrides">>
-    | undefined;
+  readSessionSettings: () => Readonly<SessionGenerationEntry> | undefined;
   prepareRead: () => Promise<void> | undefined;
   release: () => void;
   bindCreation: (
@@ -164,10 +159,23 @@ async function prepareSessionGenerationLease(
     return entry;
   };
   const changed = (change: SessionRowChange) => {
+    if (!sessionChangeScopeAffectsStoredRows(change)) {
+      return;
+    }
     if ("all" in change) {
       if (isSessionStoreTopologyChange(change)) {
         // Registration changes do not retarget an in-flight delivery. Its selected
         // store, current permissions, and actual closure remain checked below.
+        return;
+      }
+      if (
+        change.scope === "sessions" &&
+        change.factsInvalidated === undefined &&
+        change.runtimeSession === undefined &&
+        retained
+      ) {
+        // Committed writers install entry and membership before this catalog notification;
+        // the next assertion still checks the retained source and current facts.
         return;
       }
       if (typeof change.scope === "object") {
@@ -177,20 +185,11 @@ async function prepareSessionGenerationLease(
         if (change.scope.storePath && !paths.has(path.resolve(change.scope.storePath))) {
           return;
         }
-      } else if (
-        // Runtime and automation still invalidate this retained authority.
-        !sessionChangeScopeAffectsStoredRows(change) &&
-        change.scope !== "runtime" &&
-        change.scope !== "automation"
-      ) {
-        return;
       }
       invalidated = true;
       return;
     }
     if (
-      change.scope === "automation" ||
-      change.scope === "acp" ||
       change.sessionKey !== generation.sessionKey ||
       (change.agentId && change.agentId !== generation.agentId) ||
       !change.storePath ||
@@ -305,6 +304,11 @@ async function prepareSessionGenerationLease(
             databaseIdentity: source.identity.key,
             sessionKey: generation.sessionKey,
             entry: entry ? projectSessionSharingEntry(entry) : undefined,
+            followSessionKey: generation.exactTranscript
+              ? undefined
+              : generation.lifecycleRevision === null
+                ? "lifecycle"
+                : "transcript",
           });
           releases.push(prepared.release);
           const nativeOptions = { ...read!.database, path: source.path };

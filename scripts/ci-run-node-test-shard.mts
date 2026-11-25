@@ -17,11 +17,10 @@ import {
 import { rm } from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Readable } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
 import { decodeNodeTestGroups } from "./lib/ci-node-test-groups-codec.mts";
+import { relayChildStream } from "./lib/ci-test-output.mts";
 import type { CiTestRuntimePolicy, CiTestRuntimeSelection } from "./lib/ci-test-runtime.mts";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { isConstrainedCiCheckHost, isExclusiveCiTestConfig } from "./lib/local-check-runtime.mts";
@@ -318,44 +317,6 @@ export function clonePersistentCacheSlots(
   return clonedSlots;
 }
 
-const MAX_PENDING_LINE_CHARS = 1_000_000;
-
-function relayChildStream(stream: Readable, label: string, recordLine: (line: string) => void) {
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  const writeLine = (rawLine: string) => {
-    // Test names can contain NUL; keep the job log searchable as text.
-    const line = rawLine.replaceAll("\0", "\\0");
-    recordLine(line);
-    // Actions only parses workflow commands at the start of a line.
-    const workflowCommand = /^::(?:error|warning|notice|group|endgroup)(?: .*?)?::/u.test(line);
-    const output = workflowCommand ? line : `[shard:${label}] ${line}`;
-    if (!process.stdout.write(`${output}\n`)) {
-      stream.pause();
-      process.stdout.once("drain", () => stream.resume());
-    }
-  };
-  stream.on("data", (chunk: Buffer | string) => {
-    pending += decoder.write(chunk);
-    const lines = pending.split("\n");
-    pending = lines.pop() ?? "";
-    for (const line of lines) {
-      writeLine(line);
-    }
-    if (pending.length > MAX_PENDING_LINE_CHARS) {
-      writeLine(pending);
-      pending = "";
-    }
-  });
-  return () => {
-    pending += decoder.end();
-    if (pending !== "") {
-      writeLine(pending);
-      pending = "";
-    }
-  };
-}
-
 const TEST_PROJECTS_ENTRYPOINTS = ["scripts/test-projects.mts", "scripts/test-projects.mjs"];
 
 export function resolveTestProjectsEntrypoint(
@@ -621,8 +582,13 @@ export async function runShardPlans(plans: ShardPlan[], options: RunShardOptions
   // contract must not import current target discovery or runtime policy code.
   const runtimePolicy = baseEnv.OPENCLAW_CI_TEST_RUNTIME_POLICY?.trim() || "node";
   const runtimeOwner =
-    runtimePolicy === "node" ? undefined : await import("./lib/ci-test-runtime.mts");
+    runtimePolicy === "node" && !baseEnv.OPENCLAW_CI_TEST_RUNTIME
+      ? undefined
+      : await import("./lib/ci-test-runtime.mts");
   const policy = runtimeOwner?.resolveCiTestRuntimePolicy(baseEnv) ?? "node";
+  const selectRuntime = (selections: CiTestRuntimeSelection[]) =>
+    runtimeOwner?.filterCiTestRuntimeSelections(selections, baseEnv) ?? selections;
+  selectRuntime([]);
   // Respect serial timing-sensitive bins and never clone cache slots that
   // cannot receive a plan.
   const requestedConcurrency =
@@ -833,7 +799,7 @@ export async function runShardPlans(plans: ShardPlan[], options: RunShardOptions
             },
             policy,
           ) ?? [{ runtime: "node" as const }];
-        for (const selection of selections) {
+        for (const selection of selectRuntime(selections)) {
           if (interrupted || (exitCode !== 0 && exitCode !== 1)) {
             return;
           }

@@ -156,6 +156,7 @@ export function captureRequesterSettleWakeProgress(entry: SubagentRunRecord) {
       batchRunIds: wake.batchRunIds?.toSorted(),
       rearmGeneration: wake.rearmGeneration,
       requesterYieldBatch: wake.requesterYieldBatch === true,
+      requesterRunId: wake.requesterRunId,
       afterRequesterYield: wake.afterRequesterYield === true,
       yieldedFinalDeliverable: wake.yieldedFinalDeliverable === true,
       pauseNotice: wake.pauseNotice,
@@ -223,6 +224,7 @@ const requesterRetirementCustody = (current: SubagentRunRecord) => ({
     suppressTaskDelivery: current.killReconciliation.suppressTaskDelivery === true,
   },
   batchRunIds: current.requesterSettleWake?.batchRunIds?.toSorted(),
+  requesterRunId: current.requesterSettleWake?.requesterRunId,
   rearmGeneration: current.requesterSettleWake?.rearmGeneration,
   requesterYieldBatch: current.requesterSettleWake?.requesterYieldBatch === true,
   yieldedFinalDeliverable: current.requesterSettleWake?.yieldedFinalDeliverable === true,
@@ -310,5 +312,23 @@ export function isRequesterYieldCohortMember(
     wake.rearmGeneration === rearmGeneration &&
     wake.batchRunIds?.length === batchRunIds.length &&
     wake.batchRunIds.every((runId, index) => runId === batchRunIds[index])
+  );
+}
+
+/** One in-flight evaluation per owed continuation; members of one cohort share it. */
+export function requesterSettleWakeScope(entry: SubagentRunRecord): string {
+  const wake = entry.requesterSettleWake;
+  const owner = `${entry.requesterStorePath ?? ""}\0${entry.requesterAgentId ?? ""}\0${entry.requesterSessionKey}`;
+  if (entry.pauseReason === "sessions_yield" && wake?.pauseNotice) {
+    return `${owner}\0pause\0${entry.runId}\0${wake.rearmGeneration ?? ""}`;
+  }
+  return `${owner}\0${wake?.batchRunIds?.toSorted().join(",") ?? ""}\0${wake?.rearmGeneration ?? ""}`;
+}
+
+export function awaitsStoppedPauseRetirement(entry: SubagentRunRecord): boolean {
+  return (
+    entry.pauseReason !== "sessions_yield" &&
+    entry.requesterSettleWake?.pauseNotice !== undefined &&
+    isSubagentObligationRetired(entry)
   );
 }

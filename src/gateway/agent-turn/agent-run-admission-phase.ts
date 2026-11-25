@@ -18,6 +18,7 @@ import { captureRequesterCronAuthorityAdmissionAssertion } from "../../agents/su
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
 import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
 import { claimAgentRunContext, getAgentRunContext } from "../../infra/agent-run-registry.js";
+import { pluginInvocationContext } from "../../plugins/plugin-instance-scope.js";
 import { isCronSessionKey } from "../../routing/session-key.js";
 import {
   isCronExecutionInputProvenance,
@@ -365,26 +366,29 @@ export async function prepareAgentRunDispatch(
     replyDispatchRuntime = publishedRuntime;
     const acquireRuntime = (workspaceDir: string | undefined) =>
       runtimeLease.run(() =>
-        acquireAgentRunPreparedModelRuntime(
-          {
-            config: replyDispatchRuntime.config,
-            agentId: replyDispatchRuntime.agentId,
-            agentDir: replyDispatchRuntime.agentDir,
-            allowGatewaySubagentBinding: true,
-            workspaceDir: workspaceDir ?? replyDispatchRuntime.workspaceDir,
-            runtimePluginSelections: [
-              {
-                provider: resolvedRuntime.provider,
-                modelId: resolvedRuntime.model,
-                runtime: resolvedRuntime.harness,
-              },
-            ],
-          },
-          {
-            catalogMode: "static",
-            pluginGeneration: replyDispatchRuntime.pluginGeneration,
-            abortSignal: activeRunAbort.controller.signal,
-          },
+        // The selected run retains its own generation beyond this short dispatch lease.
+        pluginInvocationContext.exit(() =>
+          acquireAgentRunPreparedModelRuntime(
+            {
+              config: replyDispatchRuntime.config,
+              agentId: replyDispatchRuntime.agentId,
+              agentDir: replyDispatchRuntime.agentDir,
+              allowGatewaySubagentBinding: true,
+              workspaceDir: workspaceDir ?? replyDispatchRuntime.workspaceDir,
+              runtimePluginSelections: [
+                {
+                  provider: resolvedRuntime.provider,
+                  modelId: resolvedRuntime.model,
+                  runtime: resolvedRuntime.harness,
+                },
+              ],
+            },
+            {
+              catalogMode: "static",
+              pluginGeneration: replyDispatchRuntime.pluginGeneration,
+              abortSignal: activeRunAbort.controller.signal,
+            },
+          ),
         ),
       );
     if (canPrepareAgentSessionWorktree(params.resolvedSessionKey, params.sessionEntry)) {
@@ -486,6 +490,7 @@ export async function prepareAgentRunDispatch(
         activeRunAbort.controller.signal.throwIfAborted();
       },
       assertCompletionCurrent: () => assertInputOwnerCurrent(true),
+      onTranscriptCommitted: activeRunAbort.entry?.input.onTranscriptCommitted,
       abortSignal: activeRunAbort.controller.signal,
       getAbortStopReason: () => activeRunAbort.entry?.adapter.abortStopReason ?? "rpc",
       admittedSessionId: params.getAdmittedSessionId(),
@@ -566,11 +571,10 @@ export async function prepareAgentRunDispatch(
             },
           }
         : undefined;
-    // Accepted work retains this caller; the shared owner derives continuation from child lineage.
+    // Accepted work retains this caller's continuation for the turn's whole lifetime.
     capturedOperator = await retainGatewayOperatorRun({
       ...params,
       systemTurn,
-      spawnedBy: params.sessionEntry?.spawnedBy,
       entry: activeRunAbort.entry,
       abortSession: params.resolvedSessionKey
         ? {

@@ -47,7 +47,9 @@ export type PreparedGatewaySessionLifecycle = {
   repositoryWorkspaceId?: string;
   pendingWorktree?: InternalSessionEntry["pendingWorktree"];
   /** Reacquire source custody only around the final persistence operation. */
-  withCommit?: <T>(run: (assertSourceCurrent: SessionSourceAssertion) => Promise<T>) => Promise<T>;
+  withCommit?: <T>(
+    run: (assertSourceCurrent: SessionSourceAssertion, signal?: AbortSignal) => Promise<T>,
+  ) => Promise<T>;
   rollback?: () => Promise<void>;
 };
 
@@ -168,6 +170,8 @@ export type CreateGatewaySessionParams = {
   /** Clear a prior node binding when a new Gateway-host session replaces it. */
   clearExecBinding?: boolean;
   clearSpawnedCwd?: boolean;
+  /** Explicit worktree creation keeps the active-parent refusal. */
+  worktree?: boolean;
   fork?: boolean;
   forkFrom?: "last-completed";
   /** Live requester capability for an agent's current-transcript fork; never a wire parameter. */

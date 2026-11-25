@@ -1,8 +1,9 @@
 import { getPreparedModelRuntimeStartupStatus } from "../../agents/prepared-model-runtime.startup-status.js";
 import type { ChannelAccountSnapshot } from "../../channels/plugins/types.public.js";
-import { readChildRuntimeViability } from "../../infra/child-runtime-viability.js";
+import { prepareChildRuntimeViability } from "../../infra/child-runtime-viability.js";
 import { formatErrorMessage as formatError } from "../../infra/errors.js";
 import { readGatewayMaintenanceWork } from "../../infra/gateway-active-work.js";
+import { getGatewayRecentCrashes } from "../../infra/gateway-crash.js";
 import { prepareStatusSummary } from "../../status/summary.js";
 import { buildContextEngineHealthSummary } from "../health/context-engine.js";
 import { buildDeliveryQueueHealthSummary } from "../health/delivery-queue.js";
@@ -86,6 +87,8 @@ export const healthHandlers: GatewayRequestHandlers = {
       // The queue owner reuses health facts until a write receipt or claim expiry invalidates them.
       const deliveryQueues = await buildDeliveryQueueHealthSummary();
       const contextEngines = await buildContextEngineHealthSummary();
+      const childRuntime = await prepareChildRuntimeViability();
+      const viability = childRuntime.publish();
       // A reset sampler has no current window; never revive the cached reading.
       const eventLoop = getEventLoopHealth?.();
       respond(
@@ -93,7 +96,7 @@ export const healthHandlers: GatewayRequestHandlers = {
         {
           ...cachedState,
           // Readiness follows live admission, never the health snapshot's refresh cadence.
-          coreReady: context.getReadiness?.().coreReady,
+          coreReady: context.getReadiness?.(viability).coreReady,
           modelRuntime: getPreparedModelRuntimeStartupStatus(),
           ...(eventLoop ? { eventLoop } : {}),
           ...(contextEngines ? { contextEngines } : {}),
@@ -102,7 +105,8 @@ export const healthHandlers: GatewayRequestHandlers = {
             ? { configReload: { hotReloadStatus: configReloadHotReloadStatus } }
             : {}),
           // Live check. The cache must not keep a path that disappeared after it was stored.
-          childRuntime: readChildRuntimeViability(),
+          childRuntime: viability,
+          recentCrashes: getGatewayRecentCrashes(),
         },
         undefined,
         { cached: true },
@@ -116,13 +120,16 @@ export const healthHandlers: GatewayRequestHandlers = {
     }
     await respondUnavailableOnThrow(respond, async () => {
       const snap = await refreshHealthSnapshot({ probe: wantsProbe, includeSensitive });
+      const childRuntime = await prepareChildRuntimeViability();
+      const viability = childRuntime.publish();
       respond(
         true,
         {
           ...snap,
-          coreReady: context.getReadiness?.().coreReady,
+          coreReady: context.getReadiness?.(viability).coreReady,
           modelRuntime: getPreparedModelRuntimeStartupStatus(),
-          childRuntime: readChildRuntimeViability(),
+          childRuntime: viability,
+          recentCrashes: getGatewayRecentCrashes(),
         },
         undefined,
       );
@@ -139,6 +146,7 @@ export const healthHandlers: GatewayRequestHandlers = {
       ...(hostDesktopStatus ? { hostDesktopStatus } : {}),
     });
     const workerPools = await readGatewayWorkerPoolFacts();
+    const childRuntime = await prepareChildRuntimeViability();
     const status = prepared.publish().summary;
     const shutdownBudget = context.hostLifecycle?.getShutdownBudget?.();
     const activeWork = shutdownBudget
@@ -161,7 +169,8 @@ export const healthHandlers: GatewayRequestHandlers = {
         workerPools,
         pid: process.pid,
         shutdownBudget: shutdownStatus,
-        childRuntime: readChildRuntimeViability(),
+        childRuntime: childRuntime.publish(),
+        recentCrashes: getGatewayRecentCrashes(),
         pluginReload: context.getPluginReloadStatus?.(),
       },
       undefined,

@@ -10,6 +10,7 @@ title: "Usage tracking"
 
 - Pulls provider usage/quota directly from each provider's usage endpoint. No estimated provider billing; only provider-reported plan names, quota windows, balances, spend, budgets, daily cost history, token/model attribution, or account-state summaries.
 - Human-readable quota-window output is normalized to `X% left`, even when a provider reports consumed quota, remaining quota, or only raw counts. Providers without resettable quota windows show provider summary text instead (for example a balance).
+- Claude quota windows and extra-usage amounts accept finite numbers or numeric strings. Malformed numeric values are ignored without hiding valid sibling windows.
 - Session-level `/status` and the `session_status` tool fall back to the session's transcript log when the live session snapshot is missing token/model data. That fallback fills missing token/cache counters, can recover the active runtime model label, and prefers the larger prompt-oriented total when session metadata is missing or smaller (`totalTokensFresh !== true`, zero, or below the transcript-derived value). Nonzero live values always win over the fallback.
 
 Provider usage is cached for 60 seconds; set `models.usage.cacheTtlMs` to change this (`0` disables reuse).
@@ -29,7 +30,9 @@ Since v2026.5.7, `openclaw channels list` no longer prints provider usage; it po
 
 `/usage cost` warns that the **Today** and **Last 30d** totals may be incomplete
 if their aggregate cache is refreshing, partial, or stale, and suggests running
-the command again later. The **Session** total is loaded separately. The CLI
+the command again later. The **Session** total waits up to ten seconds for pending
+refreshes, then shows the last known total marked **stale** while refresh continues.
+Without a cached total, it shows **Session n/a**. The CLI
 `openclaw gateway usage-cost` also reports the recorded cache state before its
 totals.
 
@@ -79,11 +82,13 @@ transcript changes. A refresh that overlaps agent database creation joins that
 database's preparation before writing its projection. An empty store stays absent
 until a transcript needs a rollup. Background refresh waits for 30 seconds without new usage
 or an active agent turn. After five minutes of pending work, it can start in the
-next idle gap without another quiet period. Explicit cost and overview reads
-flush and await pending updates, so a completed turn does not need to wait for
-that timer. This display batching does not delay Goal budgets or provider billing
-limits. A restart or pricing change can require background backfill;
-the page shows partial totals while it advances. Sessions without a cached
+next idle gap without another quiet period. Explicit session cost reads flush
+pending updates within the bounded report wait. Overview reads also use their
+existing bounded refresh wait. This display batching does not delay Goal budgets
+or provider billing limits. A restart or pricing change can require background backfill;
+the page shows partial totals while it advances. A pricing change (a new build or
+model catalog update) rescans only sessions with a turn that has no recorded cost;
+sessions whose turns all recorded their cost keep their projection. Sessions without a cached
 projection remain pending without waiting for transcript statistics. Background
 backfill yields between completed transcripts after ten seconds of scanning or
 50 transcripts, whichever comes first. One large transcript or the initial

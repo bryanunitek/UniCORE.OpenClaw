@@ -118,13 +118,17 @@ serveOwnedWorkerTasks(
         if (!channel) {
           throw new Error("Transcript search requires its host status channel");
         }
-        const { searchSessionTranscriptsReadOnlySync } =
-          await import("./session-transcript-search.js");
+        const { searchSessionTranscriptsReadOnlySync, searchSessionTranscriptsFiltered } =
+          await import("./session-transcript-search.worker.js");
         const options = {
           ...request.database,
           env: cloneEnvWithPlatformSemantics(request.params.env ?? process.env),
         };
-        const { found, ...result } = searchSessionTranscriptsReadOnlySync(request.params, options);
+        const { found, ...result } = request.params.filterCandidates
+          ? await searchSessionTranscriptsFiltered(request.params, options, channel, () =>
+              control.throwIfCancelled(),
+            )
+          : searchSessionTranscriptsReadOnlySync(request.params, options);
         let indexing = false;
         if (found) {
           // Search hits describe their read snapshot; readiness comes from the projection owner.
@@ -227,7 +231,7 @@ serveOwnedWorkerTasks(
       }
       if (request.kind === "transcript-stats-batch") {
         const { readTranscriptStatsBatchReadOnlySync } =
-          await import("./session-accessor.sqlite-read.js");
+          await import("./session-accessor.sqlite-transcript-stats-read.js");
         return {
           kind: request.kind,
           stats: readTranscriptStatsBatchReadOnlySync(
@@ -608,6 +612,7 @@ serveOwnedWorkerTasks(
             };
           }
           if (
+            request.kind === "compaction-preparation" ||
             request.kind === "transcript-hydration" ||
             request.kind === "transcript-maintenance" ||
             request.kind === "current-turn-entry" ||
@@ -645,6 +650,9 @@ serveOwnedWorkerTasks(
               : request.kind,
             () => withSessionTranscriptProjectionReceipt(request.projectionReceipt, readRequest),
             request.validation,
+            request.creationClaim
+              ? { witness: request.creationClaim, assertCurrent: () => control.throwIfCancelled() }
+              : undefined,
           )
         : { ok: true, value: await readRequest() };
     } catch (error) {

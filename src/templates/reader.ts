@@ -4,7 +4,9 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import { assertNoSymlinkParents, readFileHandleBounded } from "@openclaw/fs-safe/advanced";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { MAX_WORKSPACE_BOOTSTRAP_FILE_BYTES } from "../agents/workspace-bootstrap-read.js";
+import { CRON_JOB_SCRATCH_MAX_BYTES } from "../cron/scratch-contract.js";
 import { FsSafeError, root as fsSafeRoot, type OpenResult } from "../infra/fs-safe.js";
+import { resolveFilesystemPath } from "../infra/home-dir.js";
 import { decodeUtf8Input } from "../infra/utf8-input.js";
 import { digestTemplateBytes } from "./digest.js";
 import { readTemplateOpenClawProfile } from "./openclaw-profile.js";
@@ -240,7 +242,12 @@ async function resolveSource(
 ): Promise<
   { ok: true; source: ResolvedTemplateSource } | { ok: false; diagnostics: TemplateDiagnostic[] }
 > {
-  const inputPath = resolve(path);
+  let inputPath: string;
+  try {
+    inputPath = resolveFilesystemPath(path);
+  } catch {
+    return fileFailure("read_failed", `Could not resolve Template source ${path}.`);
+  }
   const inputStat = await stat(inputPath).catch(() => undefined);
   if (!inputStat) {
     return fileFailure("read_failed", `Could not resolve Template source ${inputPath}.`);
@@ -418,6 +425,13 @@ export async function readTemplateManifestFile(
     ...parsed.manifest.workspace.files.map((entry) => entry.source),
   ].toSorted((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
 
+  const heartbeatSources = new Set(
+    [
+      parsed.manifest.workspace.bootstrapFiles["HEARTBEAT.md"],
+      ...parsed.manifest.workspace.files.filter((entry) => entry.path === "HEARTBEAT.md"),
+    ].flatMap((entry) => (entry ? [entry.source] : [])),
+  );
+
   const openedSources: Array<{ sourcePath: string; opened: OpenResult }> = [];
   const workspaceSources: TemplateWorkspaceSourceSnapshot[] = [];
   try {
@@ -474,6 +488,26 @@ export async function readTemplateManifestFile(
           `Workspace sources exceed ${MAX_MANAGED_WORKSPACE_BYTES} aggregate bytes.`,
           "$.workspace",
         );
+      }
+      if (heartbeatSources.has(sourcePath)) {
+        // Add imports HEARTBEAT.md as cron scratch, which has its own size and encoding contract.
+        const label = `HEARTBEAT.md source ${JSON.stringify(sourcePath)}`;
+        if (bytes.byteLength > CRON_JOB_SCRATCH_MAX_BYTES) {
+          return fileFailure(
+            "heartbeat_too_large",
+            `${label} is ${bytes.byteLength} bytes; the limit is ${CRON_JOB_SCRATCH_MAX_BYTES} bytes.`,
+            "$.workspace",
+          );
+        }
+        try {
+          decodeUtf8Input(bytes, label);
+        } catch (error) {
+          return fileFailure(
+            "heartbeat_invalid",
+            error instanceof Error ? error.message : String(error),
+            "$.workspace",
+          );
+        }
       }
       const digest = digestTemplateBytes(bytes);
       add(`workspace:${sourcePath}`, bytes);

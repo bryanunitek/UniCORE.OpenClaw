@@ -56,6 +56,23 @@ export function createSqliteWorkerLifecycle({
   ) => Promise<unknown>;
   fail: (slot: Slot, error: unknown) => void;
 }) {
+  function sealClients(
+    waiters: Iterable<Iterable<(error?: unknown) => void>>,
+    retainSharedState = false,
+  ): void {
+    // Seal clients and pending dispatch before the first await; accepted scopes still settle.
+    for (const waiting of waiters) {
+      for (const resume of waiting) {
+        resume(new SqliteWorkerError("SQLite worker host is closing", "overloaded"));
+      }
+    }
+    for (const client of stores.values()) {
+      if (!retainSharedState || !client.actor.stateContext) {
+        client.sealed = true;
+      }
+    }
+  }
+
   async function closeHost({
     inputAdmission,
     operations,
@@ -65,15 +82,7 @@ export function createSqliteWorkerLifecycle({
     operations: Iterable<Promise<void>>;
     waiters: Iterable<Iterable<(error?: unknown) => void>>;
   }): Promise<void> {
-    // Seal clients and pending dispatch before the first await; accepted scopes still settle.
-    for (const waiting of waiters) {
-      for (const resume of waiting) {
-        resume(new SqliteWorkerError("SQLite worker host is closing", "overloaded"));
-      }
-    }
-    for (const client of stores.values()) {
-      client.sealed = true;
-    }
+    sealClients(waiters);
     const errors: unknown[] = [];
     try {
       await inputAdmission.joinOpens();
@@ -90,6 +99,7 @@ export function createSqliteWorkerLifecycle({
     if (errors.length) {
       throw new AggregateError(errors, "SQLite worker host cleanup failed");
     }
+    stores.clear();
   }
 
   async function acquireSlot(
@@ -101,9 +111,10 @@ export function createSqliteWorkerLifecycle({
     options.assertCurrent?.();
     options.signal?.throwIfAborted();
     const shareWorkers = explicitSqliteCloseReleasesNativeResources;
-    // Agent integrity scans are synchronous; shared state and plugins need independent carriers.
+    // Synchronous scans and external databases must not pin unrelated storage carriers.
     const pool = [...slots].filter((slot) => slot.carrierClass === options.carrierClass);
-    const maxWorkers = options.carrierClass === "shared-state" ? 1 : limits.maxWorkers;
+    const maxWorkers =
+      options.carrierClass && options.carrierClass !== "agent" ? 1 : limits.maxWorkers;
     const available = pool.filter(
       (slot) =>
         !slot.failed && !slot.retiring && slot.runtimeGeneration === options.runtimeGeneration,
@@ -457,6 +468,7 @@ export function createSqliteWorkerLifecycle({
   }
 
   return {
+    sealClients,
     closeHost,
     acquireSlot,
     createSlot,

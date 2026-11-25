@@ -1,7 +1,4 @@
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { activateContextEngineRegistrations } from "../context-engine/registry.js";
 import {
@@ -48,7 +45,7 @@ import {
   stageActivePluginRegistry,
 } from "./runtime.js";
 import { validatePluginConfig } from "./schema-validator.js";
-import { hasKind } from "./slots.js";
+import { hasKind, normalizeSlotValue } from "./slots.js";
 import { encodeStartupTraceSegment } from "./startup-trace-segment.js";
 
 export type PreparedPluginConfig = {
@@ -103,12 +100,8 @@ export function resolveAuthorizedDreamingSidecar(params: {
   manifestRegistry: PluginManifestRegistry;
   memorySlot: string | null | undefined;
 }): AuthorizedDreamingSidecar | null {
-  const selectedMemoryPluginId = normalizeLowercaseStringOrEmpty(params.memorySlot);
-  if (
-    !selectedMemoryPluginId ||
-    selectedMemoryPluginId === "none" ||
-    selectedMemoryPluginId === DEFAULT_MEMORY_DREAMING_PLUGIN_ID
-  ) {
+  const selectedMemoryPluginId = normalizeSlotValue(params.memorySlot);
+  if (!selectedMemoryPluginId || selectedMemoryPluginId === DEFAULT_MEMORY_DREAMING_PLUGIN_ID) {
     return null;
   }
   const dreamingConfig = resolveMemoryDreamingConfig({
@@ -197,6 +190,8 @@ export function createPluginCandidatesFromManifestRegistry(
 
 export class PluginLoadFailureError extends Error {
   readonly registry: PluginRegistry;
+  /** Every failure is a plugin held back until Doctor runs its pending state migration. */
+  readonly onlyPendingStateMigrations: boolean;
 
   constructor(registry: PluginRegistry, failedPlugins: readonly PluginRecord[]) {
     const summary = failedPlugins
@@ -205,6 +200,12 @@ export class PluginLoadFailureError extends Error {
     super(`plugin load failed: ${summary}`);
     this.name = "PluginLoadFailureError";
     this.registry = registry;
+    this.onlyPendingStateMigrations = failedPlugins.every((entry) =>
+      registry.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.pluginId === entry.id && diagnostic.code === "plugin-state-migration",
+      ),
+    );
   }
 }
 

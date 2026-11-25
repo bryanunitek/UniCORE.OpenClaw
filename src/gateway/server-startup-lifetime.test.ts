@@ -437,7 +437,7 @@ describe("Gateway startup lifetime", () => {
   );
 
   it.each(["clean", "failed", "held-process", "held-embedded"] as const)(
-    "releases post-ready work and joins or bounds startup rollback (%s)",
+    "releases post-ready work and joins required startup rollback (%s)",
     async (mode) => {
       const port = await getFreePort();
       await using state = await createStartupTestState("gateway-post-ready-startup-failure");
@@ -507,25 +507,25 @@ describe("Gateway startup lifetime", () => {
           const settled = vi.fn();
           void startupOutcome.then(settled);
           await vi.advanceTimersByTimeAsync(10_000);
-          expect(settled).toHaveBeenCalledTimes(processOwned ? 1 : 0);
+          // Process grace reports slow cleanup; it cannot release a required sidecar join.
+          expect(settled).not.toHaveBeenCalled();
+          expect(kernel?.transportBridge.current()?.httpServer.listening).toBe(true);
+          expect(getActiveSecretsRuntimeConfigSnapshot()).not.toBeNull();
           releaseStop.resolve();
           vi.useRealTimers();
         }
         const failure = await startupOutcome;
-        if (processOwned || failCleanup) {
+        if (failCleanup) {
           expectStartupCleanupError(failure, startupError);
-          expect(formatErrorMessage(failure)).toContain(
-            processOwned ? "cleanup exceeded 5000ms" : cleanupError.message,
-          );
+          expect(formatErrorMessage(failure)).toContain(cleanupError.message);
         } else {
+          // Crossing diagnostic grace is not a cleanup failure once the required join settles.
           expect(failure).toBe(startupError);
         }
         expect(resumed).toHaveBeenCalledExactlyOnceWith({ closing: true, listening: true });
-        expect(kernel?.transportBridge.current()?.httpServer.listening).toBe(
-          failCleanup || processOwned,
-        );
+        expect(kernel?.transportBridge.current()?.httpServer.listening).toBe(failCleanup);
         expect(getActiveGatewayRootWorkCount()).toBe(0);
-        if (!failCleanup && !processOwned) {
+        if (!failCleanup) {
           expect(getActiveSecretsRuntimeConfigSnapshot()).toBeNull();
         }
       } finally {

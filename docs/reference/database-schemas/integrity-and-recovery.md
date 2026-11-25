@@ -351,6 +351,11 @@ Integrity revocation and update behavior are unchanged.
 During a one-way Gateway shutdown drain, idle native execution and retained
 reclamation connections close immediately. Active executions close when their
 final borrower releases them; active reclamation requests settle before closing.
+Native snapshot staging cancels unfinished read-only copies before joining their
+workers. Directory allocation and cleanup still settle under their original owner;
+shutdown cancellation does not abandon accepted writes in other native workers.
+Canonical shared-state close seals fresh admission and joins resource leases before
+retiring their shared actor. Global broker retirement joins that same close first.
 External cleanup can still be pending. Cancellation alone never certifies a
 seal: the last lease must still complete its checkpoint and native close.
 Restart recovery markers and reply cancellation precede background-service
@@ -442,7 +447,9 @@ marks; it does not grant migration or repair authority. Default and explicit
 artifact-preserving inspections retain their private snapshots, and an inherited
 snapshot or startup/Doctor admission keeps its existing owner.
 
-Private snapshots remain necessary for artifact-preserving inspection without a reusable seal, incomplete WAL families whose inspection would create source sidecars, and rollback journals requiring private recovery. Those cases use the existing snapshot owner and deadline; ordinary inspection errors do not trigger a full-copy fallback. A matching clean-close seal permits startup to read the unchanged, checkpointed source directly. Other live files use native SQLite reads; immutable reads require a sealed source or a verified private or explicit consolidated copy. `openclaw database preflight` performs the release-local shape comparison for an explicit copied file.
+Artifact-preserving agent header inspection preserves database contents and committed transaction visibility. It does not promise the continued absence of an empty SQLite-managed WAL or unchanged directory metadata during a last-owner close. It uses the existing native read-only connection and read-only shared-memory index for complete live WAL families. If the last owner closes between family classification and the native read, SQLite may create an empty WAL before the reader falls back to a private snapshot. This benign native companion-file lifecycle is permitted; inspection does not delete sidecars, write database contents, or admit an unavailable schema. Continuously writing stores retain the in-place, no-copy reader.
+
+Private snapshots remain necessary for artifact-preserving inspection without a reusable seal or complete live WAL family, and for rollback journals requiring private recovery. Those cases use the existing snapshot owner and deadline; ordinary inspection errors do not trigger a full-copy fallback. A matching clean-close seal permits startup to read the unchanged, checkpointed source directly. Other live files use native SQLite reads; immutable reads require a sealed source or a verified private or explicit consolidated copy. `openclaw database preflight` performs the release-local shape comparison for an explicit copied file.
 
 Startup config-health and plugin-metadata reads verify clean-close proof while
 holding physical custody in their isolated reader. They keep custody through
@@ -483,8 +490,12 @@ and ownership), the snapshot child checks the exact database's recorded Gateway
 or embedded-writer owner. A verified live process uses the existing online-backup
 owner in one read transaction while writes continue. Native SQLite may update SHM
 read marks; it does not change stored rows or the WAL. An absent, dead, or
-unverifiable owner retains the artifact-preserving copy path. Explicit inherited
-snapshots and offline maintenance/recovery remain byte-neutral. Snapshot failures
+unverifiable owner retains the artifact-preserving copy path. If a live writer
+moves a complete WAL family (main, WAL, and index present) through every copy
+attempt, that path takes one read transaction instead; only a live connection can
+keep checkpointing, so the index is current and its 96-byte commit header stays
+unchanged. Explicit inherited snapshots and offline maintenance/recovery remain
+byte-neutral whenever no writer is active. Snapshot failures
 remain errors with their original diagnostics; they never become empty inventory.
 Migration publication rechecks the current generation inside the same native
 write transaction that protects synchronous publication. Empty historical state

@@ -364,12 +364,6 @@ vi.mock("../extensions.js", () => ({
   buildEmbeddedExtensionFactories: () => [],
 }));
 
-vi.mock("../replay-history.js", () => ({
-  normalizeAssistantReplayContent: <T>(messages: T) => messages,
-  sanitizeSessionHistory: async ({ messages }: { messages: unknown[] }) => messages,
-  validateReplayTurns: async ({ messages }: { messages: unknown[] }) => messages,
-}));
-
 vi.mock("../tool-schema-runtime.js", () => ({
   logProviderToolSchemaDiagnostics: () => {},
   normalizeProviderToolSchemas: ({ tools }: { tools: unknown[] }) => tools,
@@ -390,13 +384,6 @@ vi.mock("../wait-for-idle-before-flush.js", () => ({
 vi.mock("./images.js", () => ({
   detectAndLoadPromptImages: hoisted.detectAndLoadPromptImagesMock,
   hydratePromptMediaMessages: async (messages: AgentMessage[]) => messages,
-}));
-
-// mock-isolation: Workspace tests supply runtime facts without host discovery.
-vi.mock("../../system-prompt-params.js", () => ({
-  buildSystemPromptParams: () => ({
-    runtimeInfo: {},
-  }),
 }));
 
 vi.mock("../../system-prompt-config.js", async (importOriginal) => ({

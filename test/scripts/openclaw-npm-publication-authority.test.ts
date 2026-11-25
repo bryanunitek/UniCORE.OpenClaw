@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -191,6 +191,8 @@ if (process.argv[1] === root + '/bin/gh') {
     OPENCLAW_GH_BIN: join(bin, "gh"),
     GH_TOKEN: "test-only",
     GITHUB_ACTIONS: "true",
+    GITHUB_OUTPUT: join(root, "github-output"),
+    GITHUB_STEP_SUMMARY: join(root, "github-step-summary"),
     GITHUB_REPOSITORY: f.repository,
     WORKFLOW_SHA: f.p,
     WORKFLOW_REF: f.admission.producer.workflowHeadBranch,
@@ -259,6 +261,10 @@ describe("npm final publication authority", () => {
         expect(args.slice(2)).toEqual(["--access", "public", "--tag", "beta", "--provenance"]);
       }
       expect(result.stderr).not.toContain("CANDIDATE_");
+      const outputs = existsSync(f.env.GITHUB_OUTPUT)
+        ? readFileSync(f.env.GITHUB_OUTPUT, "utf8")
+        : "";
+      expect(outputs).not.toMatch(/^(?:openclaw|gateway_protocol)_publication=/m);
     },
   );
 

@@ -655,11 +655,8 @@ describe("cold transcript storage workers", () => {
   it("reaches eligible history after more than one batch of protected old windows", async () => {
     const fixture = await createFixture();
     const protectedIds = Array.from({ length: 129 }, (_, index) => `protected-history-${index}`);
-    await replaceSessionEntry(fixture.scope, {
-      sessionId: currentId,
-      updatedAt: 1,
-      usageFamilySessionIds: protectedIds,
-    });
+    // Recent window activity protects these old transcripts.
+    const recentWindowAt = Date.now();
     runOpenClawAgentWriteTransaction(({ db: database }) => {
       const db = getNodeSqliteKysely<DB>(database);
       for (const sessionId of protectedIds) {
@@ -669,7 +666,7 @@ describe("cold transcript storage workers", () => {
             session_id: sessionId,
             session_key: fixture.scope.sessionKey,
             created_at: 0,
-            updated_at: 0,
+            updated_at: recentWindowAt,
             transcript_updated_at: 0,
           }),
         );
@@ -825,12 +822,17 @@ describe("cold transcript storage workers", () => {
         expect(readOnly().prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         await restoreSessionColdTranscript(fixture.scope);
         expect(fixture.snapshot(readOnly())).toEqual(fixture.original);
-        expect(changes).toHaveBeenCalledExactlyOnceWith({
-          storePath: fixture.scope.storePath,
-          sessionKey: fixture.scope.sessionKey,
-          scope: "transcript",
-        });
-        expect(changes.mock.results[0]?.value).toBe(false);
+        expect(changes.mock.calls).toEqual([
+          [{ all: true, scope: { agentId: fixture.options.agentId, topology: true } }],
+          [
+            {
+              storePath: fixture.scope.storePath,
+              sessionKey: fixture.scope.sessionKey,
+              scope: "transcript",
+            },
+          ],
+        ]);
+        expect(changes.mock.results.map(({ value }) => value)).toEqual([true, false]);
       } finally {
         unsubscribe();
         inspection?.close();

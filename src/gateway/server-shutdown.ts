@@ -2,6 +2,7 @@ import { collectNestedErrorCandidates } from "@openclaw/normalization-core/error
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { formatErrorMessage } from "../infra/errors.js";
 import { PluginRuntimeCloseRetainedError } from "../plugins/runtime-close-error.js";
+import { GatewayRetainedWorkTimeoutError } from "../shared/async-work-scope.js";
 import { settlesWithin } from "../shared/settle-within.js";
 import { formatGatewayPendingCloseSteps, measureGatewayCloseStep } from "./restart-trace.js";
 import type { GatewayCloseOptions } from "./server-public.js";
@@ -27,6 +28,7 @@ type GatewayShutdownStep = {
   name: string;
   run: () => Promise<void> | void;
   required?: true;
+  joinedByLateSidecarCleanup?: true;
 };
 
 /** Cleanup leftovers require process exit, but are not a failed external stop. */
@@ -40,6 +42,7 @@ export class GatewayShutdownCleanupRetainedError extends AggregateError {
 export function isGatewayCleanupRetainedError(error: unknown): boolean {
   if (
     error instanceof GatewayShutdownCleanupRetainedError ||
+    error instanceof GatewayRetainedWorkTimeoutError ||
     error instanceof PluginRuntimeCloseRetainedError
   ) {
     return true;
@@ -86,8 +89,16 @@ export async function runGatewayCloseSteps(params: {
     ...(params.disposeTerminalSessions
       ? [{ name: "terminal sessions", run: params.disposeTerminalSessions }]
       : []),
-    { name: "gateway lifetime sidecars", run: owner.stopRegisteredGatewayLifetimeSidecars },
-    { name: "post-ready sidecars", run: owner.stopRegisteredPostReadySidecars },
+    {
+      name: "gateway lifetime sidecars",
+      run: owner.stopRegisteredGatewayLifetimeSidecars,
+      joinedByLateSidecarCleanup: true,
+    },
+    {
+      name: "post-ready sidecars",
+      run: owner.stopRegisteredPostReadySidecars,
+      joinedByLateSidecarCleanup: true,
+    },
     ...(params.runStopHooks
       ? [{ name: "gateway_stop plugin hooks", run: params.runStopHooks }]
       : []),
@@ -97,7 +108,7 @@ export async function runGatewayCloseSteps(params: {
       run: owner.sealAndJoinRegisteredSidecarStops,
       required: true,
     },
-    { name: "gateway close", run: params.close },
+    { name: "gateway close", run: params.close, required: true },
   ];
   // Collect owner failures, but never release dependencies beyond a failed required join.
   const errors: Error[] = [];
@@ -116,10 +127,15 @@ export async function runGatewayCloseSteps(params: {
       if (!(await settlesWithin(pending, graceMs))) {
         const message = `${step.name} cleanup exceeded ${graceMs}ms; resources remain; pending: ${formatGatewayPendingCloseSteps()}`;
         params.onError(message);
-        leftovers.push(new Error(message));
-        // Dependencies of a retained connection writer cannot be disposed safely.
+        // Grace is diagnostic for required joins: releasing the Gateway lock
+        // invalidates state admission while their accepted finalizers still write.
         if (step.required) {
-          break;
+          await pending;
+          continue;
+        }
+        // The required late join owns these sidecars' final settlement, including rejection.
+        if (!step.joinedByLateSidecarCleanup) {
+          leftovers.push(new Error(message));
         }
       }
     } catch (error) {

@@ -56,7 +56,8 @@ type ActiveReplySteerFallbackReason =
   | "admission-changed"
   | "reply-owner-ended"
   | "model-fallback-changed"
-  | "execution-settings-changed";
+  | "execution-settings-changed"
+  | "independent-request";
 
 type ActiveReplySteerParams = {
   steeringIntent?: RunReplyAgentParams["steeringIntent"];
@@ -252,6 +253,19 @@ export async function runActiveReplySteer(
       });
       return "handled";
     }
+    // A different participant's ordinary guild message owns a separate task.
+    // Native acceptance consumes steering, so it cannot later be replayed if
+    // the model answers only the newest request. Keep custody in the FIFO queue.
+    if (
+      isInboundUserMessage &&
+      (followupRun.originatingChannel ?? followupRun.run.messageProvider) === "discord" &&
+      params.sessionCtx.ChatType === "channel" &&
+      resolveCommandTurnContext(params.sessionCtx).kind === "normal" &&
+      followupRun.run.config.messages?.queue?.allowCollaborativeSteering !== false &&
+      hasReplySteeringRequesterMismatch(followupRun, activeReplyOperation)
+    ) {
+      return await fallback("independent-request", injectionTarget.runId);
+    }
     delivery = prepareSteeringDelivery({
       agentId: followupRun.run.agentId,
       sessionKey,
@@ -423,16 +437,7 @@ export async function runActiveReplySteer(
       shouldAbortOnAdoptionError: isIngressAdoptionLostError,
     });
     if (finalization.status === "rejected") {
-      if (followupRun.controllerInput?.injection?.accepted !== true) {
-        return await fallback(finalization.outcome.reason, injectionAttempt.targetRunId);
-      }
-      // A negative final receipt cannot undo earlier native acceptance.
-      parked.consume("consumed");
-      custodyFinished = true;
-      if (replyOperationRunState) {
-        replyOperationRunState.admission = { status: "accepted", mode: "steer" };
-      }
-      return "handled";
+      return await fallback(finalization.outcome.reason, injectionAttempt.targetRunId);
     }
     // Accepted or indeterminate input cannot be abandoned for replay, even
     // when the source's later adoption callback rejects.
@@ -477,13 +482,17 @@ export async function runActiveReplySteer(
             replayForbidden = true;
           }
         }
-        if (replayForbidden || followupRun.controllerInput?.injection?.accepted === true) {
+        if (replayForbidden) {
           parked.consume("consumed");
         } else {
           try {
             assertReadCurrent();
             parked.fallback();
           } catch {
+            diagnosticLogger.warn("steering followup unavailable: source authority lost", {
+              sessionId: steerSessionId,
+              runId: params.opts?.runId,
+            });
             parked.consume();
           }
         }

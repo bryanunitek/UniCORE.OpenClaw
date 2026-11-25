@@ -7,6 +7,13 @@ read_when:
   - You are reading a child transcript from inside an agent turn
 ---
 
+An ordinary requester run ending or a later follow-up taking over does not discard
+the waiting results. An accepted completion turn keeps its delivery; findings not
+yet accepted remain pending for the requester's next turn.
+
+Transcript consumption does not confirm a channel send. An ambiguous send keeps its
+recorded uncertainty until the delivery owner resolves it.
+
 ## Announce
 
 Sub-agents report back through completion delivery:
@@ -22,6 +29,22 @@ delivery notice. The child result remains available in its session and the
 **Subagents** panel. This also applies when the completion guidance asks the parent
 to answer the user: later parent turns own any outstanding answer. A child task
 itself still owes its result; this quiet settlement applies to the parent reviewing it.
+
+An interrupted requester completion turn is not a quiet settlement. Typed cancellation,
+worker timeout, preparation invalidation, and saved-state or transcript conflicts
+retain the existing bounded retry schedule when replay is safe: three attempts,
+with 30-second and two-minute delays. Cancellation before dispatch also uses that
+schedule. Every retryable settle outcome keeps its wake; exhausting the budget
+records a permanent failure and the existing blocked-delivery notice. Runs with
+committed or unknown effects remain failed for explicit recovery instead of
+repeating their work.
+A requester bound to a removed managed worktree is a permanent refusal and needs
+an explicit worktree restore before it can accept new work. An in-progress removal
+is transient and keeps the wake pending.
+Ordinary completion delivery retains its existing frozen-result retry policy and
+delivery identity; it does not start a new requester-settle attempt.
+Explicit Stop, retired work, and intentional delivery suppression still take
+precedence; cancellation does not revive work those owners have closed.
 
 By default, delivery depends on requester depth:
 
@@ -56,6 +79,12 @@ That keeps completions on the right chat/topic even when the completion
 origin only identifies the channel. When an override selects a different
 chat or topic, it does not inherit the previous route's thread. An explicit
 thread from the binding or hook is preserved.
+
+Finished results follow the current requester agent and session key even when the
+recorded session store path changes. Live completion custody is retained only for
+same-source, same-invocation, same-ceiling batches; missing, revoked, or mixed
+custody uses a System write-only baseline. This does not relax private requester
+session ID or lifecycle-revision checks, nor replay an already consumed result.
 
 Child completion aggregation is scoped to the current requester run when
 building nested completion findings, preventing stale prior-run child

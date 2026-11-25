@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
+import { resolveIdentityPathViaExistingAncestorSync } from "../infra/boundary-path.js";
 import { formatErrorMessage, toErrorObject } from "../infra/errors.js";
+import { getStateDatabaseSchemaLease } from "../infra/gateway-state-owner.js";
+import { isPathInside } from "../infra/path-guards.js";
 import { createSqliteReadOnlyWorkerScope } from "../infra/sqlite-readonly-worker.js";
 import type { AgentDatabaseMigrationTarget } from "../infra/state-migrations.media-persistence-targets.js";
 import { runWithDoctorMigrationBackup } from "../infra/update-doctor-migration-attribution.js";
@@ -43,6 +46,22 @@ export async function createDoctorMaintenanceState(options: {
   let resourcesParent: OpenClawDatabaseMaintenanceScope | undefined;
   let inspections: ReturnType<typeof createSqliteReadOnlyWorkerScope> | undefined;
   let owner: Awaited<ReturnType<typeof acquireDoctorGatewayMaintenanceOwner>> | undefined;
+  // Post-repair work runs outside the checks callback. Its policy reads must
+  // retain the repair scope's cached handles until that scope has drained.
+  const runOwnerCheck = (check: () => void) =>
+    resources ? resources.run(check) : owner!.run(check);
+  const setOwner = (next: typeof owner) => {
+    owner = next;
+    params.lendPolicyCustody?.(
+      next && {
+        // A check nested in an owner check already holds its storage lease.
+        assertCurrent: (policy) =>
+          getStateDatabaseSchemaLease(resolveOpenClawStateSqlitePath(selectedEnv))
+            ? policy()
+            : runOwnerCheck(() => next.assertCurrent(policy)),
+      },
+    );
+  };
   const legacy = resolvePendingLegacyStateDirMigrationPaths({ env });
   let selectedEnv = legacy
     ? {
@@ -153,7 +172,7 @@ export async function createDoctorMaintenanceState(options: {
     assertAdmission?: () => void,
   ) => {
     // Transfer can retire the source owner before caller revalidation runs.
-    owner = acquired;
+    setOwner(acquired);
     try {
       acquired.assertCurrent(options.assertCurrent);
       assertAdmission?.();
@@ -180,7 +199,7 @@ export async function createDoctorMaintenanceState(options: {
       });
     } catch (error) {
       await acquired.release();
-      owner = undefined;
+      setOwner(undefined);
       throw error;
     }
     if (capture && !captureAdmitted) {
@@ -192,19 +211,12 @@ export async function createDoctorMaintenanceState(options: {
     }
   };
   const assertOwnerCurrent = (databasePath?: string) => {
-    const assertCurrent = () => {
+    runOwnerCheck(() => {
       owner!.assertCurrent(options.assertCurrent);
       if (databasePath !== undefined) {
         owner!.assertDatabaseAccess(databasePath);
       }
-    };
-    // Post-repair work runs outside the checks callback. Its policy reads must
-    // retain the repair scope's cached handles until that scope has drained.
-    if (resources) {
-      resources.run(assertCurrent);
-    } else {
-      owner!.run(assertCurrent);
-    }
+    });
   };
   const state = {
     get env() {
@@ -291,7 +303,7 @@ export async function createDoctorMaintenanceState(options: {
       await settleCapture();
       // In-tree locks cannot survive a path rename. Service stop custody remains held.
       await owner!.release();
-      owner = undefined;
+      setOwner(undefined);
       options.assertCurrent?.();
       assertAdmission?.();
       const migration = prepareLegacyStateDirMigration({ env });
@@ -400,11 +412,10 @@ export async function createDoctorMaintenanceState(options: {
       const nativeSource = captureRetainedNativeWorkerSource();
       // This phase runs after the tracked Doctor callback has settled.
       let readersRetired: boolean;
-      let brokerRetired: boolean;
       try {
         await closeResources();
         readersRetired = await retireIdleOpenClawStateReadWorkers(nativeSource);
-        brokerRetired = await nativeSource.retireIdleBroker();
+        await nativeSource.retireIdleBroker();
       } catch (cause) {
         throw new DoctorMaintenanceRefusalError(
           `Doctor inspection resource cleanup failed: ${formatErrorMessage(cause)}. Resolve this cleanup failure before restarting the Gateway or rerunning openclaw doctor --fix.`,
@@ -419,9 +430,18 @@ export async function createDoctorMaintenanceState(options: {
               assertOwnerCurrent();
               owner!.assertDatabaseAccess(resolveOpenClawStateSqlitePath(selectedEnv));
             },
-            assertResourcesSettled() {
+            assertResourcesSettled(directory) {
               // Worker threads share this PID and are invisible to the process census.
-              if (!readersRetired || !brokerRetired || nativeSource.hasActiveWorkers) {
+              // Cached plugin preparation stays alive for this command, but only a
+              // worker loaded from this runtime can hold it.
+              const holdsRuntime = nativeSource
+                .activeWorkerPaths()
+                .some(
+                  (worker) =>
+                    worker === undefined ||
+                    isPathInside(directory, resolveIdentityPathViaExistingAncestorSync(worker)),
+                );
+              if (!readersRetired || holdsRuntime) {
                 throw new Error(
                   `independent native work in this process (PID: ${process.pid}); let these holders finish, then rerun openclaw doctor --fix`,
                 );
@@ -456,7 +476,7 @@ export async function createDoctorMaintenanceState(options: {
       }
       try {
         await owner?.release();
-        owner = undefined;
+        setOwner(undefined);
       } catch (error) {
         failures.push(error);
       }

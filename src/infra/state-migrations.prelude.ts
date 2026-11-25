@@ -164,6 +164,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
   agentDatabaseTargets: readonly { agentId: string; path: string }[];
   agentDatabaseMigrationDiscovery?: PreparedAgentDatabaseMigrationDiscovery;
   integrityCheck?: "quick" | "full";
+  inspectedSessionEntryPaths?: readonly string[];
   orphanSessionStores?: ReturnType<typeof inspectOrphanSessionStoreEndpoints>;
   pluginSessionStoreAgentIds: readonly string[];
   legacySessionSurfaces: PreparedLegacySessionSurfaces;
@@ -187,6 +188,14 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
   ]);
   const entryStateChanges = (repaired: number) =>
     repaired > 0 ? [`Canonicalized entry state for ${repaired} durable session row(s).`] : [];
+  // Only a deferred update inspection reports warnings; Doctor --fix completes it later.
+  const entryStateResult = (report: { repaired: number; warnings?: string[] }) => ({
+    changes: entryStateChanges(report.repaired),
+    warnings: report.warnings ?? [],
+    ...(report.warnings
+      ? { warningDisposition: "recoverable" as const, outcome: "deferred" as const }
+      : {}),
+  });
 
   const sharedStep = (
     id: string,
@@ -219,6 +228,10 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
   const versionMigrationPaths = new Set(
     params.agentDatabaseMigrationDiscovery?.versionMigrations?.map((migration) => migration.path),
   );
+  // Preflight already inspected these targets; version-migrated targets keep their repair path.
+  inspectedEntryStatePaths = new Set(
+    params.inspectedSessionEntryPaths?.filter((pathname) => !versionMigrationPaths.has(pathname)),
+  );
   const steps: LegacyStateMigrationStep[] = [];
   if (params.mode === "doctor") {
     steps.push(
@@ -234,7 +247,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
             cfg: params.config,
             env: stateEnv,
             deferToMediaPreparation: true,
-            excludedDatabasePaths: versionMigrationPaths,
+            excludedDatabasePaths: new Set([...versionMigrationPaths, ...inspectedEntryStatePaths]),
             integrityCheck: params.integrityCheck,
             ...(params.agentDatabaseMigrationDiscovery
               ? {
@@ -243,13 +256,12 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
                 }
               : {}),
             onInspectedTargets: (targets) => {
-              inspectedEntryStatePaths = new Set(targets.map((target) => target.canonicalPath));
+              for (const target of targets) {
+                inspectedEntryStatePaths.add(target.canonicalPath);
+              }
             },
           });
-          return {
-            changes: entryStateChanges(report.repaired),
-            warnings: [],
-          };
+          return entryStateResult(report);
         },
         undefined,
         "required",
@@ -278,7 +290,8 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
                 },
               });
               return {
-                completed: true,
+                // A deferred inspection leaves this target's media migration deferred too.
+                completed: !report.warnings,
                 changes: entryStateChanges(report.repaired),
               };
             } catch (error) {
@@ -317,10 +330,7 @@ export function buildLegacyStateMigrationPreludeSteps(params: {
                 sqlitePath: target.path,
               })),
           });
-          return {
-            changes: entryStateChanges(report.repaired),
-            warnings: [],
-          };
+          return entryStateResult(report);
         },
         undefined,
         "required",

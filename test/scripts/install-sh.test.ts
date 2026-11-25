@@ -528,6 +528,32 @@ NODE
     expect(result.status, result.stderr || result.stdout).toBe(0);
   });
 
+  it("publishes Git clones before Node is provisioned (#195366)", () => {
+    const result = runInstallShell(`
+      set -euo pipefail
+      source "${SCRIPT_PATH}"
+      run_quiet_step() { shift; "$@"; }
+      ui_error() { :; }
+      ui_info() { :; }
+      node() { echo "node ran before ensure_node" >&2; return 127; }
+      git() {
+        local target="\${*: -1}"
+        mkdir -p "$target/.git" "$target/src"
+        printf 'complete\\n' > "$target/checkout.marker"
+      }
+      fresh="$HOME/no-node/fresh"
+      clone_git_checkout_transactionally https://example.invalid/openclaw.git "$fresh" --filter=blob:none
+      [[ -f "$fresh/checkout.marker" && -d "$fresh/.git" && -d "$fresh/src" ]]
+      empty="$HOME/no-node/empty"
+      mkdir -p "$empty"
+      clone_git_checkout_transactionally https://example.invalid/openclaw.git "$empty"
+      [[ -f "$empty/checkout.marker" && -d "$empty/.git" && -d "$empty/src" ]]
+      [[ -z "$(find "$HOME/no-node" "$empty" -maxdepth 1 -name '.openclaw-clone.*' -print -quit)" ]]
+    `);
+
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+  });
+
   it("keeps the full Git install on the canonical checkout after an alias is retargeted", () => {
     const result = runInstallShell(`
       set -euo pipefail
@@ -2436,17 +2462,22 @@ EOF
     expect(result.stdout).toContain("fund=false");
   });
 
-  it("warns before redirecting an unwritable npm prefix and persists it before shell guards", () => {
-    const tmp = tempDirs.make("openclaw-install-npm-prefix-");
-    const home = join(tmp, "home");
-    const events = join(tmp, "events.log");
-    mkdirSync(home, { recursive: true });
-    writeFileSync(
-      join(home, ".bashrc"),
-      'case $- in\n  *i*) ;;\n  *) return ;;\nesac\nexport PATH="$HOME/.npm-global/bin:$PATH"\n',
-    );
+  it.each(["success", "mkdir", "config"] as const)(
+    "redirects an unwritable npm prefix only after successful setup: %s",
+    (failure) => {
+      const tmp = tempDirs.make("openclaw-install-npm-prefix-");
+      const home = join(tmp, "home");
+      const events = join(tmp, "events.log");
+      mkdirSync(home, { recursive: true });
+      if (failure === "mkdir") {
+        writeFileSync(join(home, ".npm-global"), "existing user file");
+      }
+      writeFileSync(
+        join(home, ".bashrc"),
+        'case $- in\n  *i*) ;;\n  *) return ;;\nesac\nexport PATH="$HOME/.npm-global/bin:$PATH"\n',
+      );
 
-    const result = runInstallShell(`
+      const result = runInstallShell(`
       set -euo pipefail
       source "${SCRIPT_PATH}"
       SHELL=/bin/bash
@@ -2462,6 +2493,7 @@ EOF
         fi
         if [[ "$1" == "config" && "$2" == "set" && "$3" == "prefix" ]]; then
           printf 'npm-set:%s\\n' "$4" >> "$events"
+          ${failure === "config" ? "return 73" : ""}
           return 0
         fi
         return 1
@@ -2469,30 +2501,43 @@ EOF
       ui_info() { printf 'info:%s\\n' "$*" >> "$events"; }
       ui_warn() { printf 'warn:%s\\n' "$*" >> "$events"; }
       ui_success() { printf 'success:%s\\n' "$*" >> "$events"; }
-      fix_npm_permissions
+      fix_npm_permissions || exit 1
       cat "$events"
       printf 'first=%s\\n' "$(sed -n '1p' "$HOME/.bashrc")"
       HOME=${JSON.stringify(home)} PATH=/usr/bin:/bin bash -c 'source_rc() { . "$HOME/.bashrc"; }; source_rc; printf "path=%s\\n" "\${PATH%%:*}"'
     `);
 
-    expect(result.status).toBe(0);
-    const lines = result.stdout.trim().split("\n");
-    const warningIndex = lines.findIndex((line) =>
-      line.includes("The installer will switch npm's user prefix"),
-    );
-    const npmSetIndex = lines.findIndex((line) => line.startsWith("npm-set:"));
-    const noSudoWarningIndex = lines.findIndex((line) => line.includes("Avoid sudo npm i -g"));
-    expect(warningIndex).toBeGreaterThanOrEqual(0);
-    expect(npmSetIndex).toBeGreaterThan(warningIndex);
-    expect(noSudoWarningIndex).toBeGreaterThan(npmSetIndex);
-    expect(result.stdout).toContain("npm global prefix is not writable");
-    expect(result.stdout).toContain("npm normally writes that setting to ~/.npmrc");
-    expect(result.stdout).toContain("npm i -g openclaw@latest");
-    expect(result.stdout).toContain("using this user prefix");
-    expect(result.stdout).not.toContain("has been saved");
-    expect(result.stdout).toContain('first=export PATH="$HOME/.npm-global/bin:$PATH"');
-    expect(result.stdout).toContain(`path=${home}/.npm-global/bin`);
-  });
+      if (failure !== "success") {
+        expect(result.status, result.stdout + result.stderr).toBe(1);
+        const recorded = readFileSync(events, "utf8");
+        expect(recorded).not.toContain("success:");
+        expect(recorded).not.toContain("Avoid sudo npm i -g");
+        expect(readFileSync(join(home, ".bashrc"), "utf8")).toMatch(/^case \$-/);
+        if (failure === "mkdir") {
+          expect(recorded).not.toContain("npm-set:");
+          expect(readFileSync(join(home, ".npm-global"), "utf8")).toBe("existing user file");
+        }
+        return;
+      }
+      expect(result.status).toBe(0);
+      const lines = result.stdout.trim().split("\n");
+      const warningIndex = lines.findIndex((line) =>
+        line.includes("The installer will switch npm's user prefix"),
+      );
+      const npmSetIndex = lines.findIndex((line) => line.startsWith("npm-set:"));
+      const noSudoWarningIndex = lines.findIndex((line) => line.includes("Avoid sudo npm i -g"));
+      expect(warningIndex).toBeGreaterThanOrEqual(0);
+      expect(npmSetIndex).toBeGreaterThan(warningIndex);
+      expect(noSudoWarningIndex).toBeGreaterThan(npmSetIndex);
+      expect(result.stdout).toContain("npm global prefix is not writable");
+      expect(result.stdout).toContain("npm normally writes that setting to ~/.npmrc");
+      expect(result.stdout).toContain("npm i -g openclaw@latest");
+      expect(result.stdout).toContain("using this user prefix");
+      expect(result.stdout).not.toContain("has been saved");
+      expect(result.stdout).toContain('first=export PATH="$HOME/.npm-global/bin:$PATH"');
+      expect(result.stdout).toContain(`path=${home}/.npm-global/bin`);
+    },
+  );
 
   it.each([
     { shell: "bash", profiles: [".bashrc", ".profile"], absent: [".zshrc", ".zprofile"] },
@@ -2820,6 +2865,114 @@ EOF
     expect(readFileSync(join(home, ".profile"), "utf8")).toBe("# untouched\n");
     expect(existsSync(join(home, ".bashrc"))).toBe(false);
   });
+
+  it.each([false, true])(
+    "keeps the final shell handoff actionable (PATH ready=%s)",
+    (pathReady) => {
+      const home = tempDirs.make("install-final home-");
+      const binDir = join(home, "npm prefix", "bin");
+      mkdirSync(binDir, { recursive: true });
+      const cliPath = join(binDir, "openclaw");
+      writeFileSync(
+        cliPath,
+        [
+          "#!/bin/sh",
+          'case "$*" in',
+          "  --version) printf '%s\\n' '2026.11.5' ;;",
+          "  doctor*) printf '%s\\n' 'doctor-fixture-complete' ;;",
+          "  'onboard --help') printf '%s\\n' 'onboard-fixture-help' ;;",
+          "  'daemon status --json') printf '%s\\n' '{\"service\":{\"loaded\":false}}' ;;",
+          "  'plugins update'*) exit 0 ;;",
+          "  'dashboard --help') exit 1 ;;",
+          "  *) exit 64 ;;",
+          "esac",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(cliPath, 0o755);
+      const originalPath = pathReady ? `${binDir}:/usr/bin:/bin` : "/usr/bin:/bin";
+      const provisioningMocks = [
+        "bootstrap_gum_temp",
+        "print_installer_banner",
+        "print_gum_status",
+        "show_install_plan",
+        "ensure_node",
+        "check_git",
+        "fix_npm_permissions",
+        "prepare_git_wrapper_backup_for_npm",
+        "install_openclaw",
+        "retire_git_wrapper_after_npm_install",
+        "warn_duplicate_openclaw_global_installs",
+      ]
+        .map((name) => `${name}() { :; }`)
+        .join("\n");
+
+      for (const configPresent of [false, true]) {
+        const result = runInstallShell(
+          [
+            `source ${JSON.stringify(SCRIPT_PATH)}`,
+            'export HOME="$FIXTURE_HOME"',
+            'export PATH="$FIXTURE_BIN:$PATH"',
+            'ORIGINAL_PATH="$FIXTURE_ORIGINAL_PATH"',
+            "INSTALL_METHOD=npm",
+            "NO_ONBOARD=1",
+            "NO_PROMPT=1",
+            "VERIFY_INSTALL=1",
+            provisioningMocks,
+            "detect_os_or_die() { OS=linux; }",
+            "detect_openclaw_checkout() { return 1; }",
+            "check_existing_openclaw() { return 1; }",
+            'npm_global_bin_dir() { printf "%s\\n" "$FIXTURE_BIN"; }',
+            `has_openclaw_config() { return ${configPresent ? 0 : 1}; }`,
+            "refresh_gateway_service_if_loaded() { :; }",
+            "main 2>&1",
+          ].join("\n"),
+          {
+            SHELL: "/bin/bash",
+            NVM_DIR: "",
+            FIXTURE_HOME: home,
+            FIXTURE_BIN: binDir,
+            FIXTURE_ORIGINAL_PATH: originalPath,
+          },
+        );
+        const output = stripVTControlCharacters(`${result.stdout}\n${result.stderr}`);
+        expect(result.status, output).toBe(0);
+        const summary = pathReady
+          ? "OpenClaw installed successfully"
+          : "Installed; one shell setup step remains";
+        expect(output).toContain(summary);
+        if (pathReady) {
+          expect(output).not.toContain("Installed; one shell setup step remains");
+          expect(output).not.toContain("export PATH=");
+        } else {
+          expect(output).not.toContain("OpenClaw installed successfully");
+          expect(output).toContain(binDir);
+          const repair = output.match(/For this shell, run:\n {4}(.+)/)?.[1];
+          expect(repair, output).toBeTruthy();
+          const repaired = runInstallShell(`${repair}; openclaw --version`, {
+            HOME: home,
+            PATH: originalPath,
+          });
+          expect(repaired.status, repaired.stdout + repaired.stderr).toBe(0);
+          expect(repaired.stdout).toContain("2026.11.5");
+          expect(output.lastIndexOf("export PATH=")).toBeGreaterThan(output.indexOf(summary));
+        }
+        if (configPresent) {
+          expect(output).toContain("Doctor complete");
+          expect(output.indexOf(summary)).toBeGreaterThan(output.indexOf("Doctor complete"));
+        } else {
+          const handoff = output.match(/Skipping onboard \(requested\); run (.+) onboard later/);
+          expect(handoff, output).not.toBeNull();
+          const help = runInstallShell(`${handoff![1]} onboard --help`, {
+            HOME: home,
+            PATH: originalPath,
+          });
+          expect(help.status, `${help.stdout}\n${help.stderr}`).toBe(0);
+          expect(help.stdout).toContain("onboard-fixture-help");
+        }
+      }
+    },
+  );
 
   it("uses a quoted absolute openclaw path in follow-up commands when npm bin is not on the original PATH", () => {
     const tmp = tempDirs.make("openclaw-install-command-");

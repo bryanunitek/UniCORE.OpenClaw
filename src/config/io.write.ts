@@ -75,7 +75,6 @@ import {
   restoreLoggedConfigWarningFingerprint,
 } from "./io.state.js";
 import {
-  ConfigRuntimeRefreshError,
   configWriteCommittedSnapshot,
   configWritePostCommitRollback,
   type ConfigWriteInputBasis,
@@ -89,13 +88,16 @@ import {
   createConfigValidationFailedError,
   type ConfigWriteRollbackStatus,
 } from "./io.write-errors.js";
+import { preflightConfigRuntimeWrite } from "./io.write-preflight.js";
 import { injectExplicitlySetPaths, resolvePersistCandidateForWrite } from "./io.write-prepare.js";
 import { rejectConfigWriteForBlockingReasons } from "./io.write-rejected.js";
 import {
   assertBaseSnapshotStillCurrent,
+  captureConfigRootWriteTarget,
   createConfigFileWriteGuard,
   resolveConfigSizeBaselineBytes,
   resolveConfigStatMetadata,
+  resolveConfigWriteDirectory,
   resolveConfigWriteBlockingReasons,
   resolveConfigWriteSuspiciousReasons,
   rollbackConfigFileWriteIfUnchanged,
@@ -103,14 +105,13 @@ import {
 import { prepareConfigWriteTopology } from "./io.write-topology.js";
 import { formatConfigIssueLines } from "./issue-format.js";
 import { warnIfJSON5CommentsWillBeStripped } from "./json5-comments.js";
+import * as legacy from "./legacy-workboard-database.js";
 import { applyMergePatch, createMergePatch } from "./merge-patch.js";
-import { resolveStateDir } from "./paths.js";
 import { setConfigResolutionFacts } from "./resolution-facts.js";
-import { preflightRuntimeSnapshotWrite } from "./runtime-snapshot.js";
 import type { OpenClawConfig } from "./types.js";
 import { validateConfigObjectRawWithPlugins } from "./validation.js";
 import { rejectConfigNonFiniteNumbers } from "./value-tree.js";
-import { bindConfigWriteLockGuard } from "./write-authority.js";
+import { bindConfigWriteLockGuard, mergeConfigWriteOptions } from "./write-authority.js";
 import { captureConfigWriteLockGuard } from "./write-lock.js";
 
 export async function writeConfigFileFromContext(
@@ -120,13 +121,14 @@ export async function writeConfigFileFromContext(
   readSnapshot: () => Promise<ReadConfigFileSnapshotInternalResult>,
 ): Promise<InternalConfigWriteResult> {
   const { deps, configPath, options: ioOptions } = context;
-  const stateContext = { env: deps.env, homedir: deps.homedir };
   const sourceGuard = captureConfigWriteLockGuard(configPath);
   const doctorAuthority = getUpdateDoctorConfigWriteAuthority(configPath);
   let options = bindConfigWriteLockGuard(writeOptions, sourceGuard);
   const databaseAccessAllowed = options.databaseAccess !== "none";
   options.assertConfigPathForWrite?.();
   assertConfigWriteAllowedInCurrentMode({ configPath, env: deps.env });
+  const { path: publicationPath, pathProof } = captureConfigRootWriteTarget(configPath, deps.fs);
+  options = mergeConfigWriteOptions(options, { assertConfigPathForWrite: pathProof.assertCurrent });
   const unsetPaths = resolveManagedUnsetPathsForWrite(options.unsetPaths);
   const snapshotRead = options.baseSnapshot
     ? {
@@ -140,7 +142,7 @@ export async function writeConfigFileFromContext(
     : undefined;
   const configForWrite = preserveDeferredPluginMigrationConfig({
     sourceConfig: snapshot.sourceConfig,
-    nextConfig: cfg,
+    nextConfig: legacy.normalizeLegacyWorkboardDatabaseConfig(cfg, deps.env),
     pending: pendingMigrations ?? [],
     writeOptions: options,
   });
@@ -194,6 +196,7 @@ export async function writeConfigFileFromContext(
     ...(options.unsetPaths ?? []),
   ]);
   const hasAuthoredIncludes = containsConfigIncludeDirective(snapshot.parsed);
+  const rootAuthoredConfig = legacy.projectLegacyWorkboardWrite(snapshot, configForWrite, deps.env);
   // Preserve roster includes during Doctor repairs; bootstrap rosters use explicitSetPaths.
   if (snapshot.valid || (snapshot.exists && hasAuthoredIncludes)) {
     const webhookMigration = hasAuthoredIncludes
@@ -210,7 +213,7 @@ export async function writeConfigFileFromContext(
       sourceConfigValid: snapshot.valid,
       sourceConfigBeforeMigrations: snapshot.sourceConfigBeforeMigrations,
       nextConfig: webhookMigration?.config ?? authoredConfig,
-      rootAuthoredConfig: snapshot.parsed,
+      rootAuthoredConfig,
       agentRosterIncludeOwned: snapshot.agentRosterIncludeOwned,
       keyedAgentEntryIncludePaths: keyedAgentEntryIncludes?.includePaths,
       unsetPaths,
@@ -229,7 +232,7 @@ export async function writeConfigFileFromContext(
         persistedCandidate: persistCandidate,
         runtimeConfig: authoredRuntimeConfig,
         sourceConfig: authoredSourceConfig,
-        rootAuthoredConfig: snapshot.parsed,
+        rootAuthoredConfig,
         explicitSetPaths: webhookMigration.paths,
         allowIncludeAncestorExplicitSetPaths: true,
       });
@@ -300,7 +303,7 @@ export async function writeConfigFileFromContext(
     ? await resolveConfigWriteStateSelection(snapshot.sourceConfig, deps.env)
     : undefined;
   const priorSnapshotAuditRecord = await withConfigWriteState(stateSelection, () =>
-    readLatestConfigSnapshotAuditRecordAsync(stateContext, options.assertConfigPathForWrite),
+    readLatestConfigSnapshotAuditRecordAsync(deps, options.assertConfigPathForWrite),
   );
 
   options.assertConfigPathForWrite?.();
@@ -424,7 +427,7 @@ export async function writeConfigFileFromContext(
     options.assertConfigPathForWrite?.();
     await withConfigWriteState(stateSelection, () =>
       appendConfigAuditRecord({
-        ...stateContext,
+        ...deps,
         record: finalizeConfigWriteAuditRecord({
           base: auditRecordBase,
           result,
@@ -445,33 +448,19 @@ export async function writeConfigFileFromContext(
     appendWriteAudit,
   });
 
-  const preCommitRuntimePreflight =
-    options.preCommitRuntimePreflight ??
-    (async (sourceConfig: OpenClawConfig) => {
-      await preflightRuntimeSnapshotWrite({
-        nextSourceConfig: sourceConfig,
-        refreshOptions: options.runtimeRefresh,
-        formatRefreshError: (error) => formatErrorMessage(error),
-        createRefreshError: (detail, cause) =>
-          new ConfigRuntimeRefreshError(
-            `Config write blocked before committing ${configPath}: active SecretRef resolution failed: ${detail}`,
-            { cause },
-          ),
-      });
-    });
-  await preCommitRuntimePreflight(sourceConfigForPreflight);
+  if (options.preCommitRuntimePreflight) {
+    await options.preCommitRuntimePreflight(sourceConfigForPreflight);
+  } else {
+    await preflightConfigRuntimeWrite(configPath, sourceConfigForPreflight, options.runtimeRefresh);
+  }
 
   const publication: { phase: "unpublished" | "removed" | "published" | "accepted" } = {
     phase: "unpublished",
   };
   let restoreFile: ((assertCurrent: () => void) => Promise<boolean>) | undefined;
   let rollbackStatus: ConfigWriteRollbackStatus = "not-restored";
-  const stateDirectory = {
-    path: resolveStateDir(deps.env, deps.homedir),
-    warn: (message: string) => deps.logger.warn(message),
-  };
+  const stateDirectory = resolveConfigWriteDirectory(configPath, publicationPath, deps);
   try {
-    options.assertConfigPathForWrite?.();
     if (options.baseSnapshot) {
       assertBaseSnapshotStillCurrent(snapshot, configPath, deps.fs);
     }
@@ -484,14 +473,17 @@ export async function writeConfigFileFromContext(
       warn: (message) => deps.logger.warn(message),
       skipOutputLogs: options.skipOutputLogs,
     });
+    const publicationSnapshot = { ...snapshot, path: publicationPath };
     const writeGuard = createConfigFileWriteGuard(
-      configPath,
+      publicationPath,
       deps.fs,
       options.assertConfigPathForWrite,
       {
-        snapshot,
+        snapshot: publicationSnapshot,
         stateDirectory,
+        targetPathProof: pathProof,
         includeGraph: { hashes: includeFileHashes, targets: includeFileTargets },
+        validateUtf8: options.allowDestructiveWrite !== true,
         onRootRemoved: () => {
           publication.phase = "removed";
         },
@@ -503,8 +495,8 @@ export async function writeConfigFileFromContext(
     // The writer owns compensation identity; callers supply the still-live enclosing owner.
     restoreFile = (assertCurrent) =>
       rollbackConfigFileWriteIfUnchanged({
-        configPath,
-        previousSnapshot: snapshot,
+        configPath: publicationPath,
+        previousSnapshot: publicationSnapshot,
         committedHash: publication.phase === "removed" ? hashConfigRaw(null) : nextHash,
         fsModule: deps.fs,
         stateDirectory,
@@ -519,8 +511,12 @@ export async function writeConfigFileFromContext(
             : publish(),
       });
     await using preparedFile = await prepareConfigFileWrite({
-      configPath,
-      dirMode: readExistingStateRootMode(path.dirname(configPath), stateDirectory.path, deps.fs),
+      configPath: publicationPath,
+      dirMode: readExistingStateRootMode(
+        path.dirname(publicationPath),
+        stateDirectory.path,
+        deps.fs,
+      ),
       content: json,
       previousRaw: snapshot.raw,
       warn: (message) => (options.skipOutputLogs ? undefined : deps.logger.warn(message)),
@@ -579,13 +575,13 @@ export async function writeConfigFileFromContext(
       const offlineChangedPaths = new Set<string>();
       collectChangedPaths(
         priorSnapshotAuditRecord.fingerprintedAuthoredConfig,
-        fingerprintConfigSnapshotAuthoredConfig(snapshot.parsed, stateContext),
+        await fingerprintConfigSnapshotAuthoredConfig(snapshot.parsed, deps),
         "",
         offlineChangedPaths,
       );
       await withConfigWriteState(acceptedStateSelection, () =>
         appendConfigAuditRecord({
-          ...stateContext,
+          ...deps,
           record: {
             ts: new Date().toISOString(),
             source: "config-io",
@@ -612,7 +608,7 @@ export async function writeConfigFileFromContext(
     const writtenSnapshotAuditRecord = await withConfigWriteState(acceptedStateSelection, () =>
       upsertConfigSnapshotAuditRecordAsync(
         {
-          ...stateContext,
+          ...deps,
           configPath,
           rawHash: nextHash,
           authoredConfig: stampedOutputConfig,
@@ -646,7 +642,7 @@ export async function writeConfigFileFromContext(
           await withConfigWriteState(acceptedStateSelection, () =>
             restoreConfigSnapshotAuditRecordAsync(
               {
-                ...stateContext,
+                ...deps,
                 snapshot: priorSnapshotAuditRecord,
                 expectedSnapshot: writtenSnapshotAuditRecord,
               },
@@ -689,6 +685,7 @@ export async function writeConfigFileFromContext(
       }
       try {
         writeOptions.assertConfigPathForWrite?.();
+        pathProof.assertCurrent();
       } catch {
         // Lost path provenance forbids auditing, but does not replace the original failure.
         throw error;

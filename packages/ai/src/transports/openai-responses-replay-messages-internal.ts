@@ -3,7 +3,7 @@ import {
   isRuntimeContextMessage,
   runtimeContextContentToText,
   type Api,
-  type AssistantMessage,
+  type AssistantHistoryMessage,
   type Context,
   type Model,
 } from "@openclaw/llm-core";
@@ -25,8 +25,10 @@ import {
 } from "../providers/tool-result-text.js";
 import { shortHash } from "../utils/hash.js";
 import { prepareSystemPrompt } from "../utils/system-prompt-cache-boundary.js";
+import { parseOpenAIResponsesTextSignature } from "../utils/text-signature.js";
 import {
   buildOpenAIResponsesCompactionReplayPlan,
+  readOpenAIResponsesItemRecoveryAnchor,
   isSafeResponsesReplayItemId,
   type OpenAIResponsesReplayMode,
 } from "./openai-responses-compaction-replay.js";
@@ -43,6 +45,7 @@ import { supportsNativeOpenAIResponsesEndpoint } from "./openai-responses-endpoi
 import { createResponsesInputReplay } from "./openai-responses-input-replay.js";
 import {
   normalizeOpenAIResponsesReasoningReplayItem,
+  replayOpenAIResponsesToolArguments,
   resolveReplayableResponsesMessageId,
 } from "./openai-responses-replay.js";
 import {
@@ -150,7 +153,7 @@ function normalizeResponsesReplayItemId(id: string | undefined): string | undefi
 
 export { encodeTextSignatureV1 } from "../utils/text-signature.js";
 
-function responsesAssistantTurnKey(message: AssistantMessage) {
+function responsesAssistantTurnKey(message: AssistantHistoryMessage) {
   // Early fragments keep this identity when the provider ID arrives at completion.
   const id = message.turnId || message.responseId;
   return id ? `${message.provider}:${message.api}:${message.model}:${id}` : undefined;
@@ -198,43 +201,6 @@ function orderResponsesAsyncToolResults(source: Context["messages"]): Context["m
   return ordered;
 }
 
-function parseOpenAIResponsesTextSignature(
-  signature: string | undefined,
-): { id?: string; phase?: "commentary" | "final_answer"; sources?: string } | undefined {
-  if (!signature) {
-    return undefined;
-  }
-  if (signature.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(signature) as {
-        v?: unknown;
-        id?: unknown;
-        phase?: unknown;
-        sources?: unknown;
-      };
-      if (parsed.v === 1) {
-        const id = typeof parsed.id === "string" ? parsed.id : undefined;
-        const phase =
-          parsed.phase === "commentary" || parsed.phase === "final_answer"
-            ? parsed.phase
-            : undefined;
-        // A reasoning-dropped replay keeps the phase but omits the paired id.
-        if (id !== undefined || phase !== undefined) {
-          return {
-            id,
-            phase,
-            ...(typeof parsed.sources === "string" ? { sources: parsed.sources } : {}),
-          };
-        }
-        return undefined;
-      }
-    } catch {
-      // Keep legacy plain-string behavior below.
-    }
-  }
-  return { id: signature };
-}
-
 const responsesInputSource = Symbol("openclaw.responsesInputSource");
 
 /** Source identity survives payload spreads but never enters serialized provider input. */
@@ -272,6 +238,7 @@ type ConvertResponsesMessagesOptions = {
   replayMode?: OpenAIResponsesReplayMode;
   retainUserProvenance?: boolean;
   mutableInput?: boolean;
+  onItemRecovery?: () => void;
 };
 
 // Weak source keys release projections with history. Keep a bounded set of route/position
@@ -356,6 +323,9 @@ function convertResponsesMessagesWithStyle(
     sessionId: options?.sessionId,
     mode: options?.replayMode,
   });
+  if (replayPlan.itemRecovery) {
+    options?.onItemRecovery?.();
+  }
   const transformMessages = (source: Context["messages"]) =>
     providerStyle
       ? transformProviderMessages(source, model, normalizeToolCallId)
@@ -398,16 +368,19 @@ function convertResponsesMessagesWithStyle(
     ? [replayPlan.compaction, ...transformedMessages]
     : transformedMessages;
   // Responses continuation requires the complete prior input before tool output.
-  // Each carrier stays with its preceding user/checkpoint; moving it past an
-  // appended steering user would rewrite the already admitted request prefix.
+  // A turn's carrier stays with its user/checkpoint; a steering carrier stays where first sent.
   const isCarrier = (message: (typeof replayMessages)[number]) =>
     "role" in message && hasRuntimeContextMarker(message);
   if (replayMessages.some(isCarrier)) {
     const anchored: typeof replayMessages = [];
     // A canonical window is already emitted above; its checkpoint anchors an otherwise userless tail.
     let insertionIndex = replayPlan.compactedWindow ? 0 : undefined;
-    for (const message of replayMessages) {
-      if (isCarrier(message) && insertionIndex !== undefined) {
+    for (const [index, message] of replayMessages.entries()) {
+      const next = replayMessages[index + 1];
+      const previous = anchored[(insertionIndex ?? 0) - 1];
+      const nextIsUser = next && "role" in next && next.role === "user";
+      const steering = previous && isCarrier(previous) && nextIsUser && !isCarrier(next);
+      if (isCarrier(message) && insertionIndex !== undefined && !steering) {
         anchored.splice(insertionIndex++, 0, message);
         continue;
       }
@@ -422,12 +395,18 @@ function convertResponsesMessagesWithStyle(
     replayMessages = anchored;
   }
   let msgIndex = 0;
+  let recoveryAnchor = replayPlan.itemRecovery?.anchor;
+  let pastRecoveryBoundary = false;
+  const recoveredCalls = recoveryAnchor ? new Set<string>() : undefined;
+  const replayCallId = (id: string) =>
+    recoveryAnchor ? `call_${shortHash(`${recoveryAnchor}:${id}`)}` : id;
   const appendAssistant = createResponsesInputReplay(model);
   const inHistorySystemUpdates = supportsNativeOpenAIResponsesEndpoint(model);
   const convertMessage = (
     msg: Context["messages"][number],
     messageIndex: number,
   ): ResponseInput => {
+    const replayItemIds = shouldReplayResponsesItemIds && !recoveryAnchor;
     const converted: ResponseInput = [];
     if (inHistorySystemUpdates && isRuntimeContextMessage(msg)) {
       converted.push(
@@ -476,12 +455,15 @@ function convertResponsesMessagesWithStyle(
       const sourceTurnKey = responsesAssistantTurnKey(msg);
       const sourceFragmentId = msg.content.find((block) => block.type === "toolCall")?.id;
       let textFallbackOrdinal = 0;
-      let previousReplayItemWasReasoning = false;
+      let previousReasoningHasId = false;
       let seenReplayableReasoning = false;
       const isDifferentModel =
         msg.model !== model.id && msg.provider === model.provider && msg.api === model.api;
       for (const block of msg.content) {
         if (block.type === "thinking") {
+          if (recoveryAnchor) {
+            continue;
+          }
           if (
             block.thinkingSignature &&
             (providerStyle || block.thinkingSignature.startsWith("{"))
@@ -503,39 +485,39 @@ function convertResponsesMessagesWithStyle(
               readOpenAIResponsesReasoningReplayBlockMetadata(isRecord(block) ? block : {}),
               providerStyle ? { preserveUnattributedEncryptedContent: true } : undefined,
             );
-            if (!shouldReplayResponsesItemIds) {
-              delete replayableReasoningItem.id;
-              // Summaries alone cannot verify stateless reasoning and poison
-              // the next cached continuation, even if this request succeeds.
-              if (!replayableReasoningItem.encrypted_content) {
-                continue;
-              }
-            }
+            // Native OpenAI cannot verify IDs from unstored reasoning. Ciphertext is
+            // self-contained; dependent message and call IDs must follow its omission.
+            // Foundry instead validates ciphertext against its original ID.
             if (
-              shouldReplayResponsesItemIds &&
-              !providerStyle &&
-              model.provider === "github-copilot" &&
-              !isSafeResponsesReplayItemId(replayableReasoningItem.id)
+              replayableReasoningItem.encrypted_content &&
+              (inHistorySystemUpdates || !replayItemIds)
+            ) {
+              delete replayableReasoningItem.id;
+            } else if (
+              !replayItemIds ||
+              (!providerStyle &&
+                model.provider === "github-copilot" &&
+                !isSafeResponsesReplayItemId(replayableReasoningItem.id))
             ) {
               continue;
             }
             output.push(replayableReasoningItem as ResponseInputItem);
-            previousReplayItemWasReasoning = true;
+            const reasoningId: unknown = replayableReasoningItem.id;
+            previousReasoningHasId = typeof reasoningId === "string";
             seenReplayableReasoning ||=
-              typeof replayableReasoningItem.id === "string" &&
-              replayableReasoningItem.id.startsWith("rs_");
+              typeof reasoningId === "string" && reasoningId.startsWith("rs_");
           }
         } else if (block.type === "text") {
           const textSignature = parseOpenAIResponsesTextSignature(block.textSignature);
           let msgId = resolveReplayableResponsesMessageId({
-            replayResponsesItemIds: shouldReplayResponsesItemIds,
+            replayResponsesItemIds: replayItemIds,
             textSignatureId: textSignature?.id,
             // Async prefixes own a call; the final tail has none. Both survive history pruning.
             fallbackId: sourceTurnKey
               ? `msg_${shortHash(JSON.stringify([sourceTurnKey, sourceFragmentId]))}`
               : `msg_${messageIndex}`,
             fallbackOrdinal: textFallbackOrdinal,
-            previousReplayItemWasReasoning,
+            previousReplayItemWasReasoning: previousReasoningHasId,
           });
           if (!textSignature?.id) {
             textFallbackOrdinal += 1;
@@ -563,30 +545,30 @@ function convertResponsesMessagesWithStyle(
             phase: textSignature?.phase,
           };
           output.push(messageItem as ResponseInputItem);
-          previousReplayItemWasReasoning = false;
+          previousReasoningHasId = false;
         } else if (block.type === "toolCall") {
           const separatorIndex = block.id.indexOf("|");
           const callId = separatorIndex === -1 ? block.id : block.id.slice(0, separatorIndex);
           const itemIdRaw = separatorIndex === -1 ? undefined : block.id.slice(separatorIndex + 1);
           // Orphan fc_* ids can be rejected; omit them on the wire without rewriting history.
           const itemId =
-            shouldReplayResponsesItemIds &&
+            replayItemIds &&
             (!itemIdRaw?.startsWith("fc_") || (seenReplayableReasoning && !isDifferentModel))
               ? itemIdRaw
               : undefined;
           output.push({
             type: "function_call",
             ...(itemId ? { id: itemId } : {}),
-            call_id: callId,
+            call_id: replayCallId(callId),
             name: block.name,
             ...(block.async ? { async: true } : {}),
-            arguments: providerStyle
-              ? JSON.stringify(block.arguments)
-              : typeof block.arguments === "string"
-                ? block.arguments
-                : JSON.stringify(block.arguments ?? {}),
+            arguments: replayOpenAIResponsesToolArguments(
+              block,
+              providerStyle,
+              msg.model === model.id && msg.provider === model.provider && msg.api === model.api,
+            ),
           });
-          previousReplayItemWasReasoning = false;
+          previousReasoningHasId = false;
         }
       }
       // Completed encrypted reasoning is self-contained, including steered async
@@ -650,7 +632,7 @@ function convertResponsesMessagesWithStyle(
       }
       converted.push({
         type: "function_call_output",
-        call_id: callId,
+        call_id: replayCallId(callId),
         output,
       });
     }
@@ -667,9 +649,28 @@ function convertResponsesMessagesWithStyle(
     options?.retainUserProvenance === true,
   ]);
   for (const msg of replayMessages) {
+    if (
+      "role" in msg &&
+      msg.role === "assistant" &&
+      replayPlan.itemRecovery &&
+      readOpenAIResponsesItemRecoveryAnchor(msg.providerReplay) === replayPlan.itemRecovery.anchor
+    ) {
+      pastRecoveryBoundary = true;
+    }
     if (!("role" in msg)) {
       messages.push(msg);
       continue;
+    }
+    recoveryAnchor =
+      !pastRecoveryBoundary || (msg.role === "toolResult" && recoveredCalls?.has(msg.toolCallId))
+        ? replayPlan.itemRecovery?.anchor
+        : undefined;
+    if (recoveryAnchor && msg.role === "assistant") {
+      for (const block of msg.content) {
+        if (block.type === "toolCall") {
+          recoveredCalls?.add(block.id);
+        }
+      }
     }
     // Prepared suffix results resolve IDs against the current request's call map.
     // Images already have prepared scalar facts. Caching their composed data URLs
@@ -679,7 +680,9 @@ function convertResponsesMessagesWithStyle(
       !preparedRequestSuffix.has(context) &&
       immutable.isDeeplyFrozenPlainData(msg) &&
       (typeof msg.content === "string" || !msg.content.some((block) => block.type === "image"));
-    const key = `${projectionKey}:${msgIndex}`;
+    const key = recoveryAnchor
+      ? `${projectionKey}:${msgIndex}:${recoveryAnchor}`
+      : `${projectionKey}:${msgIndex}`;
     let projections = reusable ? responsesMessageProjections.get(msg) : undefined;
     let output = projections?.get(key);
     if (!output) {

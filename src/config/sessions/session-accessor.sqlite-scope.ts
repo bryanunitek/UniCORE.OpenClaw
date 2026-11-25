@@ -214,7 +214,13 @@ export async function runExclusiveSqliteSessionWrite<T>(
       { operation, ownerKind: isMainThread ? "main" : "worker", actorId: threadId },
       () =>
         writer === "worker"
-          ? runOpenClawAgentWorkerWrite(databaseOptions, admitted, timing, signal)
+          ? runOpenClawAgentWorkerWrite(
+              databaseOptions,
+              admitted,
+              timing,
+              signal,
+              operation === "session.history.free-pages" ? "background" : undefined,
+            )
           : runOpenClawAgentWriteAdmission(
               databaseOptions,
               admitted,
@@ -326,7 +332,9 @@ export function resolveSqliteWriteAdmissionScope(
 export function withPreparedSqliteScope<T>(
   scope: SqliteScopeInput & { sessionKey: string },
   run: (resolved: ResolvedSqliteScope) => T | Promise<T>,
+  signal?: AbortSignal,
 ): T | Promise<T> {
+  signal?.throwIfAborted();
   const env = cloneEnvWithPlatformSemantics(scope.env ?? process.env);
   env.OPENCLAW_STATE_DIR = resolveStateDir(env);
   const captured = { ...scope, env };
@@ -341,7 +349,7 @@ export function withPreparedSqliteScope<T>(
     return run(resolveSqliteScope(captured, undefined, target));
   }
   // Shared and custom locators need worker-owned discovery; the resolved writer owns admission.
-  return prepareSqliteScopeTarget(captured).then((prepared) =>
+  return prepareSqliteScopeTarget(captured, signal).then((prepared) =>
     run(resolveSqliteScope(captured, undefined, prepared)),
   );
 }

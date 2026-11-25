@@ -1,4 +1,5 @@
 import { isAnthropicOAuthApiKey } from "@openclaw/ai/internal/anthropic";
+import { resolveAgentReasoningOption } from "../../packages/agent-core/src/reasoning.js";
 import type { ReplyPayload } from "../auto-reply/reply-payload.js";
 import { streamWithPayloadPatch } from "../llm/providers/stream-wrappers/stream-payload-utils.js";
 import type { AssistantMessageEvent, Message, Model } from "../llm/types.js";
@@ -9,6 +10,7 @@ import type { RunBtwSideQuestionParams } from "./btw-runtime.js";
 import { collectTextContentBlocks } from "./content-blocks.js";
 import { EmbeddedBlockChunker } from "./embedded-agent-block-chunker.js";
 import { applyExtraParamsToAgent } from "./embedded-agent-runner/extra-params.js";
+import { wrapStreamFnSanitizeMalformedToolCalls } from "./embedded-agent-runner/run/attempt-tool-call-replay-sanitization.js";
 import { materializeProviderContext } from "./embedded-agent-runner/run/images.js";
 import { wrapStreamFnWithMessageTransform } from "./embedded-agent-runner/run/message-transform-stream-wrapper.js";
 import { prepareEmbeddedSessionForkContext } from "./embedded-agent-runner/session-fork-context.js";
@@ -19,8 +21,10 @@ import type { ImageSanitizationLimits } from "./image-sanitization.js";
 import { resolveThinkingSelection } from "./model-thinking-default.js";
 import { registerProviderStreamForModel } from "./provider-stream.js";
 import { getModelRegistryRuntime } from "./sessions/model-registry-runtime.js";
+import { withPreparedSessionCapabilityRead } from "./subagents/spawn/subagent-session-store.js";
 import { resolveEffectiveToolFsWorkspaceOnly } from "./tool-fs-policy.js";
 import { sanitizeImageBlocks } from "./tool-images.js";
+import { resolveTranscriptPolicy } from "./transcript-policy.js";
 import { normalizeUsage, type NormalizedUsage } from "./usage.js";
 
 const log = createSubsystemLogger("agents/btw");
@@ -36,7 +40,7 @@ type SideQuestionStreamInput = {
   workspaceDir: string;
 };
 
-function resolveSideQuestionStream(input: SideQuestionStreamInput) {
+async function resolveSideQuestionStream(input: SideQuestionStreamInput) {
   const {
     params,
     modelRegistry,
@@ -77,11 +81,11 @@ function resolveSideQuestionStream(input: SideQuestionStreamInput) {
   if (params.toolCalls !== "deny") {
     return streamFn;
   }
-  // Anthropic serves a fork the parent's cached prefix only at the parent's thinking config, so
-  // resolve the level as the parent's turn does: session override, then agent/model defaults.
+  // Anthropic and OpenAI serve a fork the parent's cached prefix only at the parent's thinking
+  // config, so resolve the level as the parent's turn does: session override, then defaults.
   // Other APIs keep the session override until their cache behavior is measured.
   const thinkLevel =
-    runtimeModel.api === "anthropic-messages"
+    runtimeModel.api === "anthropic-messages" || runtimeModel.api === "openai-responses"
       ? resolveThinkingSelection({
           cfg: params.cfg,
           agentId: params.agentId,
@@ -113,26 +117,32 @@ function resolveSideQuestionStream(input: SideQuestionStreamInput) {
     ),
   };
   const thinkingLevel = mapThinkingLevelForProvider(thinkLevel, runtimeModel);
-  applyExtraParamsToAgent(
-    agent,
-    params.cfg,
-    runtimeModel.provider,
-    runtimeModel.id,
-    undefined,
-    thinkingLevel,
-    params.agentId,
-    workspaceDir,
-    runtimeModel,
-    params.agentDir,
-    undefined,
-    { auth },
+  // Hosted tools change the provider prefix; apply the parent's configured tool policy, whose
+  // delegated envelope reads persisted ancestor rows the fork's own read did not prepare.
+  await withPreparedSessionCapabilityRead(() =>
+    applyExtraParamsToAgent(
+      agent,
+      params.cfg,
+      runtimeModel.provider,
+      runtimeModel.id,
+      undefined,
+      thinkingLevel,
+      params.agentId,
+      workspaceDir,
+      runtimeModel,
+      params.agentDir,
+      undefined,
+      { auth, nativeWebSearchPolicyContext: { sessionKey: params.sessionKey } },
+    ),
   );
   const preparedStream = agent.streamFn;
+  // The parent's agent loop derives its request reasoning from the level the same way.
+  const reasoning = resolveAgentReasoningOption(runtimeModel, mapThinkingLevel(thinkingLevel));
   return (
     model: Model,
     context: Parameters<typeof streamFn>[1],
     options: Parameters<typeof streamFn>[2],
-  ) => preparedStream(model, context, { reasoning: mapThinkingLevel(thinkingLevel), ...options });
+  ) => preparedStream(model, context, { reasoning, ...options });
 }
 
 export async function runBtwSessionFork(
@@ -144,7 +154,7 @@ export async function runBtwSessionFork(
   const { params, runtimeModel, apiKey, sessionId, workspaceDir, assertCurrent } = input;
   const delivery = params.sessionEntry.delivery;
   const externalDelivery = delivery?.kind === "external" ? delivery : undefined;
-  const context = await prepareEmbeddedSessionForkContext({
+  const { context, promptCacheKey } = await prepareEmbeddedSessionForkContext({
     target: {
       agentId: params.agentId,
       sessionId,
@@ -167,7 +177,8 @@ export async function runBtwSessionFork(
   assertCurrent();
   return runEmbeddedSessionFork({
     context,
-    streamFn: resolveSideQuestionStream(input),
+    streamFn: await resolveSideQuestionStream(input),
+    options: { promptCacheKey },
     question: params.question,
     model: runtimeModel,
     apiKey,
@@ -187,7 +198,20 @@ export async function runLightweightBtwStream(
 ): Promise<ReplyPayload | undefined> {
   const { params, runtimeModel, apiKey, imageLimits, messages, inFlightPrompt, recordBtwUsage } =
     input;
-  const streamFn = resolveSideQuestionStream(input);
+  const streamFn = wrapStreamFnSanitizeMalformedToolCalls(
+    await resolveSideQuestionStream(input),
+    undefined,
+    resolveTranscriptPolicy({
+      provider: runtimeModel.provider,
+      modelId: runtimeModel.id,
+      modelApi: runtimeModel.api,
+      model: runtimeModel,
+      config: params.cfg,
+      workspaceDir: input.workspaceDir,
+      directApiKey: Boolean(apiKey) && !isAnthropicOAuthApiKey(apiKey),
+    }),
+    runtimeModel.provider,
+  );
 
   const chunker =
     params.opts?.onBlockReply && params.blockReplyChunking

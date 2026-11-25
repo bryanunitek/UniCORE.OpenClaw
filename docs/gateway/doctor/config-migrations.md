@@ -275,6 +275,15 @@ a Claude CLI fallback is left unchanged, and an existing `anthropic/*` entry is
 never replaced. Updates run the same repair through the backed-up Doctor config
 write; `openclaw doctor` without `--fix` reports it.
 
+Doctor rewrites legacy `claude-cli/<model>` refs to `anthropic/<model>` and pins
+the `claude-cli` runtime on that model entry. Runtime is chosen per model, so the
+rewrite would also move any direct `anthropic/<model>` selection onto Claude CLI.
+Doctor keeps the `claude-cli/*` refs as written, and reports a warning, when an
+agent runs the same model both ways: in its primary, fallbacks, heartbeat, or
+subagent model (including selections inherited from `agents.defaults`), or by
+listing both spellings in one model map or allowlist. Both routes keep working.
+The same rule applies to `google-gemini-cli/*` refs.
+
 ## Command-owner target kinds
 
 Doctor preserves `commands.ownerAllowFrom` target kinds declared by channel plugins.
@@ -1063,7 +1072,10 @@ The Codex plugin's `codex-native-assignment-repair` runs during
 `openclaw doctor --fix` and update-time Doctor, after session repair. It collapses
 proven duplicate assignments for the same child and native turn and removes
 assignments whose requester session, lifecycle, or connection is provably
-obsolete. Compatible aliases retain their receipt and recorded-result metadata;
+obsolete. An assignment is kept only when its lifecycle revision equals the
+requester's, including legacy owners where both are absent. A revision on only
+one side, such as after a reset that kept the session ID, cannot be recovered
+and is removed. Compatible aliases retain their receipt and recorded-result metadata;
 conflicting facts produce a recoverable warning without changing the row.
 Separate pending turns of one child are preserved. Repairs use the
 existing SQLite backup and exact-row compare-and-apply owner; no database schema

@@ -4,7 +4,6 @@ import {
   revalidateAgentDatabaseTerminalOpenAsync,
 } from "../../state/openclaw-agent-db-terminal.js";
 import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
-import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write-admission.js";
 import {
   prepareSqliteTranscriptReadScope,
   toDatabaseOptions,
@@ -24,9 +23,14 @@ import {
   seedSessionActorTranscriptContext,
 } from "./session-actor-transcript-replica.js";
 import { readRestoredSessionTranscriptInWorker } from "./session-cold-storage-read.js";
+import type {
+  SessionPreparedCompactionInput,
+  SessionPreparedCompactionValue,
+} from "./session-compaction-prepared.types.js";
 import type { SessionEntryCohortRequest } from "./session-entry-read.types.js";
 import type { SessionTranscriptContextSelection } from "./session-history-read.types.js";
 import type { SessionTranscriptMaintenanceRead } from "./session-transcript-hydration.types.js";
+import { readSessionTranscriptCohort } from "./session-transcript-read-cohort.js";
 import {
   resolveSessionTranscriptReadFence,
   resolveSqliteSessionTranscriptReadFence,
@@ -55,6 +59,10 @@ import {
 } from "./transcript-write-context.js";
 
 type SessionTranscriptHydrationReader = {
+  /** Native read workers only; memory transcripts keep their existing array path. */
+  readCompaction?: (
+    operation: SessionPreparedCompactionInput["operation"],
+  ) => Promise<SessionPreparedCompactionValue>;
   target: CapturedSessionTranscriptTargetBinding;
   assertCurrent: () => void;
   read: (options?: { compaction?: true }) => Promise<PreparedSessionTranscriptHydration>;
@@ -253,16 +261,20 @@ export function prepareSessionTranscriptHydration(
     if (!prepared) {
       return undefined;
     }
+    // The target may name a session-store locator (sessions.json); the resident state names
+    // the physical database the admission was committed to.
+    const databasePath =
+      hot.target.database.kind === "file" ? hot.target.database.nativeLocation : target.storePath;
     runWithSessionTranscriptReadFence(admission, () =>
       resolveSqliteSessionTranscriptReadFence({
-        database: { path: target.storePath },
+        database: { path: databasePath },
         ...target,
       }),
     );
     if (selection) {
       const transcript = readSessionActorTranscriptAnchors(
         hot,
-        { agentId: target.agentId, path: target.storePath, sessionId: target.sessionId },
+        { agentId: target.agentId, path: databasePath, sessionId: target.sessionId },
         selection,
         retained?.tail,
         retained?.anchors,
@@ -317,8 +329,6 @@ export function prepareSessionTranscriptHydration(
         return withSessionTranscriptReadSource(
           target,
           async ({ scope, resolved, owner, expectedIdentity, assertCurrent: assertSource }) => {
-            const { captureSessionEntryNativeMutationWitness } =
-              await import("./session-entry-read-ordered.js");
             assertSource();
             const database = {
               agentId: resolved.databaseAgentId ?? resolved.agentId,
@@ -329,29 +339,23 @@ export function prepareSessionTranscriptHydration(
             await readRestoredSessionTranscriptInWorker(
               { scope, resolved, owner, assertCurrent: assertSource },
               () =>
-                runOpenClawAgentWriteAdmission(
+                readSessionTranscriptCohort(
                   database,
-                  async (_identity, assertOwner) => {
-                    assertSource();
-                    const assertNative = captureSessionEntryNativeMutationWitness([database]);
-                    const prepared =
-                      retainedRead(selection, resolved) ??
-                      (await owner.readTranscript(
-                        {
-                          target: scope,
-                          resolvedScope: resolved,
-                          expectedIdentity,
-                          limits: contextLimits,
-                          admission,
-                          transcript: selection,
-                          preparedEntry: readOwnedSessionTranscriptEntry(target),
-                        },
-                        signal,
-                      ));
-                    signal?.throwIfAborted();
-                    assertOwner();
-                    assertSource();
-                    assertNative();
+                  async () =>
+                    retainedRead(selection, resolved) ??
+                    (await owner.readTranscript(
+                      {
+                        target: scope,
+                        resolvedScope: resolved,
+                        expectedIdentity,
+                        limits: contextLimits,
+                        admission,
+                        transcript: selection,
+                        preparedEntry: readOwnedSessionTranscriptEntry(target),
+                      },
+                      signal,
+                    )),
+                  (prepared) => {
                     retainRead(prepared);
                     const consumed = consume(prepared);
                     if (isPromiseLike(consumed)) {
@@ -359,15 +363,15 @@ export function prepareSessionTranscriptHydration(
                       throw new Error("Transcript cohort consumers must remain synchronous");
                     }
                   },
-                  true,
-                  undefined,
+                  assertSource,
                   signal,
                   "history.hydration",
+                  { sessionKey: target.sessionKey, sessionId: scope.sessionId },
                 ),
             );
           },
           signal,
-          // Cohort consumption holds the writer through read failure and reader cleanup.
+          // Keep discovery separate from the bounded history worker.
           targetDiscoveryLane,
         );
       }
@@ -399,6 +403,10 @@ export function prepareSessionTranscriptHydration(
   return {
     target,
     read,
+    readCompaction: (operation) =>
+      readInOwner((owner, resolvedScope) =>
+        owner.readCompaction({ target, resolvedScope, admission, operation }, signal),
+      ),
     readCohort,
     readCurrentTurnEntry,
     readMaintenance,

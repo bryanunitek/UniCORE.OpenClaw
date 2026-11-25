@@ -13,6 +13,7 @@ import { augmentChatHistoryWithCanvasBlocks } from "./chat-display-projection.ca
 import {
   projectChatDisplayMessage,
   projectChatDisplayMessages,
+  projectChatDisplayMessagesWithState,
 } from "./chat-display-projection.js";
 import { sanitizeChatHistoryMessages } from "./chat-display-projection.sanitize.js";
 
@@ -364,6 +365,29 @@ it("matches later audio against text left by an earlier supplement", () => {
     { ...reply(1), content: [text("same"), secondAudio] },
     { ...reply(2), content: [text("same"), caption, firstAudio] },
   ]);
+  expect(projectStable(messages, { maxChars: 2 }).map((message) => message.content)).toEqual([
+    [text("sa\n...(truncated)..."), secondAudio],
+    [text("sa\n...(truncated)..."), { ...caption, text: "ca\n...(truncated)..." }, firstAudio],
+  ]);
+});
+
+it.each([
+  ["original tail", 1],
+  ["different tail", 2],
+] as const)("compares complete delivery-mirror text before display capping (%s)", (tail, count) => {
+  const messages = [
+    assistant([text("Shared preview: original tail")], { __openclaw: { id: "source" } }),
+    assistant([text(`Shared preview: ${tail}`)], {
+      provider: "openclaw",
+      model: "delivery-mirror",
+      openclawDeliveryMirror: { kind: "channel-final", sourceAssistantMessageId: "source" },
+    }),
+  ];
+  const displayed = projectStable(messages, { maxChars: 8 });
+  expect(displayed).toHaveLength(count);
+  for (const message of displayed) {
+    expect(message.content).toEqual([text("Shared p\n...(truncated)...")]);
+  }
 });
 
 it.each(["next-renderable", "last-renderable", "last-assistant"] as const)(
@@ -560,7 +584,7 @@ const terminal = (runId = "run-a") => ({
 const projectedIds = (messages: unknown[]) =>
   projectChatDisplayMessages(messages).map((message) => message["__openclaw"]);
 
-it.each(["length", "stop"])("hides empty %s attempts when no recovery is pending", (stopReason) => {
+it.each(["length", "stop"])("hides empty %s attempts", (stopReason) => {
   const empty = assistant([text("")], { stopReason, __openclaw: { runId: "run-empty" } });
   const thinking = { ...empty, content: [text(""), { type: "thinking", thinking: "" }] };
   const toolMessage = assistant([tool], { stopReason });
@@ -569,7 +593,7 @@ it.each(["length", "stop"])("hides empty %s attempts when no recovery is pending
     toolMessage,
     answer,
   ]);
-  expect(projectStable([empty], { assistantErrorPending: true })).toEqual([empty]);
+  expect(projectStable([empty], { assistantErrorPending: true })).toEqual([]);
 });
 
 it.each(["length", "stop"])("retains keyed commentary from a %s attempt", (stopReason) => {
@@ -628,6 +652,67 @@ it.each([
     ).toEqual(expected);
   }
 });
+
+it("drops invisible assistant attempts without pending recovery", () => {
+  const emptyAttempt = (id: string, stopReason: "length" | "stop") =>
+    assistant([text(""), { type: "thinking", thinking: "" }], {
+      stopReason,
+      __openclaw: { id, runId: "run-empty" },
+    });
+  expect(
+    projectStable([
+      user,
+      emptyAttempt("empty-primary", "length"),
+      emptyAttempt("empty-fallback", "stop"),
+      assistant([text("model-only")], { stopReason: "stop", openclawDisplayContent: [] }),
+    ]),
+  ).toEqual([user]);
+});
+
+it.each([false, true])(
+  "retains completed material without settling pending recovery (earlier page=%s)",
+  (assistantErrorPending) => {
+    const reasoning = assistant([{ type: "thinking", thinking: "Compare the evidence." }], {
+      stopReason: "stop",
+      __openclaw: { id: "reasoning", runId: "run-a" },
+    });
+    const progress = "Checking the evidence.";
+    const commentary = assistant([phasedText(progress, "commentary")], {
+      stopReason: "length",
+      __openclaw: { id: "commentary", runId: "run-a" },
+    });
+    const input = [
+      ...(assistantErrorPending ? [] : [failed]),
+      reasoning,
+      commentary,
+      ...["stop", "length"].map((stopReason) =>
+        assistant([text(" "), { type: "thinking", thinking: "" }], { stopReason }),
+      ),
+    ];
+    const original = structuredClone(input);
+    const projected = projectChatDisplayMessagesWithState(input, {
+      assistantErrorPending,
+      includeCommentaryFallbacks: true,
+    });
+    expect(projected).toMatchObject({
+      messages: [
+        reasoning,
+        {
+          content: [text(progress)],
+          __openclaw: commentary["__openclaw"],
+          openclawStreamFallback: { source: "segment", itemId: "commentary" },
+        },
+      ],
+      assistantErrorPending: true,
+      assistantErrorRecoveryObserved: false,
+    });
+    expect(projectChatDisplayMessages(projected.messages)).toEqual(projected.messages);
+    expect(input).toEqual(original);
+    for (const token of ["NO_REPLY", "HEARTBEAT_OK"]) {
+      expect(projectStable([assistant([...reasoning.content, text(token)], {})])).toEqual([]);
+    }
+  },
+);
 
 const legacyGuidance = "The provider stopped this request as a safety precaution (misalignment).";
 it.each([

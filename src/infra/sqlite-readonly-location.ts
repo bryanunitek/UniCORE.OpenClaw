@@ -406,7 +406,10 @@ function* createStableReadOnlyCopyInTempDirectory(
       ? sqliteSnapshotStagingError(tempDir, error, false, pathname)
       : error;
     if (tempDir && existingTempDir === undefined) {
-      removeTempDirectory(tempDir);
+      const errors: unknown[] = [stagingError];
+      if (!removeTempDirectory(tempDir, (cleanupError) => errors.push(cleanupError))) {
+        throw preparationCleanupError(errors, "SQLite snapshot preparation");
+      }
     }
     throw stagingError;
   }
@@ -551,35 +554,27 @@ async function prepareReadOnlySourceInProcess(
     try {
       const journalMode = readSourceJournalMode(canonicalPath);
       const sidecars = readSourceSidecars(canonicalPath);
-      let prepared: PreparedSqliteReadOnlyLocation;
       if (journalMode === "empty" || (journalMode === "wal" && (!sidecars.wal || !sidecars.shm))) {
         // Incomplete inactive families need one private recovery copy so opening
         // SQLite cannot create or recover coordination files beside the source.
-        prepared = await createStableReadOnlyCopy(canonicalPath, journalMode, stagingRoot, signal);
-      } else {
-        try {
-          prepared = await createOnlineReadOnlyBackup(
-            canonicalPath,
-            stagingRoot,
-            signal,
-            onProgress,
-          );
-        } catch (error) {
-          signal?.throwIfAborted();
-          if (
-            error instanceof AggregateError ||
-            !isSqliteReadOnlyError(error) ||
-            readSourceJournalMode(canonicalPath) !== "rollback" ||
-            !readSourceSidecars(canonicalPath).journal
-          ) {
-            throw error;
-          }
-          // Hot rollback recovery must operate on private files. A native
-          // read-only open refuses before backup starts, so this is the only copy.
-          prepared = await createStableReadOnlyCopy(canonicalPath, "rollback", stagingRoot, signal);
-        }
+        return await createStableReadOnlyCopy(canonicalPath, journalMode, stagingRoot, signal);
       }
-      return prepared;
+      try {
+        return await createOnlineReadOnlyBackup(canonicalPath, stagingRoot, signal, onProgress);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (
+          error instanceof AggregateError ||
+          !isSqliteReadOnlyError(error) ||
+          readSourceJournalMode(canonicalPath) !== "rollback" ||
+          !readSourceSidecars(canonicalPath).journal
+        ) {
+          throw error;
+        }
+        // Hot rollback recovery must operate on private files. A native
+        // read-only open refuses before backup starts, so this is the only copy.
+        return await createStableReadOnlyCopy(canonicalPath, "rollback", stagingRoot, signal);
+      }
     } catch (error) {
       if (!(error instanceof SqliteSourceChangedError) || attempt + 1 >= MAX_SNAPSHOT_ATTEMPTS) {
         throw error;
@@ -645,15 +640,55 @@ export function prepareSqliteReadOnlyLocationSyncInProcess(
   );
 }
 
+// Every attempt saw committed writes reach the main file or restart the WAL.
+const LIVE_WRITER_CHANGES: ReadonlySet<SqliteSnapshotChangeReason> = new Set([
+  "wal-copy-unstable",
+  "main-changed-during-copy",
+  "wal-changed-during-copy",
+]);
+
 /** Artifact-preserving acquisition with native CoW where supported, in the isolated child. */
-export function prepareSqliteReadOnlyCopyInProcess(
+export async function prepareSqliteReadOnlyCopyInProcess(
   pathname: string,
   stagingRoot?: SqliteSnapshotDestination,
   expectedSourceIdentity?: DatabaseFileIdentity,
 ): Promise<PreparedSqliteReadOnlyLocation> {
-  return copyPreparedLocation(
-    prepareArtifactPreservingCopy(pathname, stagingRoot, expectedSourceIdentity),
-  );
+  try {
+    return await copyPreparedLocation(
+      prepareArtifactPreservingCopy(pathname, stagingRoot, expectedSourceIdentity),
+    );
+  } catch (error) {
+    if (!(error instanceof SqliteSourceChangedError) || !LIVE_WRITER_CHANGES.has(error.reason)) {
+      throw error;
+    }
+    const canonicalPath = fs.realpathSync.native(pathname);
+    const source = openPinnedFile(canonicalPath, expectedSourceIdentity);
+    try {
+      const sidecars = readSourceSidecars(canonicalPath);
+      if (
+        readSourceJournalMode(canonicalPath, expectedSourceIdentity) !== "wal" ||
+        !sidecars.wal ||
+        !sidecars.shm ||
+        sidecars.journal
+      ) {
+        throw error;
+      }
+      // Only a live writer can keep checkpointing past every byte copy, and it holds the
+      // WAL index open: one read transaction cannot recover it or change its 96-byte
+      // commit header, only reader slots after it. Idle and crashed families, which a
+      // native open could recover, never churn and keep their byte-neutral copy.
+      const prepared = await createOnlineReadOnlyBackup(canonicalPath, stagingRoot);
+      try {
+        assertPinnedIdentityUnchanged(source);
+      } catch (identityError) {
+        prepared.cleanup();
+        throw identityError;
+      }
+      return prepared;
+    } finally {
+      fs.closeSync(source.descriptor);
+    }
+  }
 }
 
 /** Fixed metadata inspection in the read-only child; no payload scan or backup
@@ -663,6 +698,7 @@ export async function inspectSqliteSchemaHeaderInProcess(
   stagingRoot?: string,
   agentSchemaVersionForOwnership?: number,
   preserveSourceArtifacts = false,
+  options: { cleanupFailure?: "warn" } = {},
 ) {
   const canonicalPath = fs.realpathSync.native(pathname);
   if (preserveSourceArtifacts) {
@@ -670,6 +706,7 @@ export async function inspectSqliteSchemaHeaderInProcess(
       await prepareSqliteReadOnlyCopyInProcess(canonicalPath, stagingRoot),
       undefined,
       agentSchemaVersionForOwnership,
+      options,
     );
   }
   const mode = readSourceJournalMode(canonicalPath);
@@ -702,7 +739,12 @@ export async function inspectSqliteSchemaHeaderInProcess(
   // An incomplete WAL family would create source sidecars on native open.
   // The existing snapshot owner also handles hot rollback recovery privately.
   const prepared = await prepareReadOnlySourceInProcess(canonicalPath, stagingRoot);
-  return readSqliteSchemaHeaderFromSnapshot(prepared, undefined, agentSchemaVersionForOwnership);
+  return readSqliteSchemaHeaderFromSnapshot(
+    prepared,
+    undefined,
+    agentSchemaVersionForOwnership,
+    options,
+  );
 }
 
 export function prepareSqliteReadOnlyLocationInProcess(

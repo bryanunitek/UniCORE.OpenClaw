@@ -10,6 +10,7 @@ import {
   collectSourceCheckoutPluginBuildEntries,
   createBundledPluginBuildInventory,
 } from "./scripts/lib/bundled-plugin-build-entries.mjs";
+import { createEmptyCompanionChunksPlugin } from "./scripts/lib/empty-companion-chunks.mts";
 import { createFsSafeWindowsHelperAssetPlugin } from "./scripts/lib/fs-safe-windows-helper-asset.mts";
 import { createGatewayRunChunkMetadataPlugin } from "./scripts/lib/gateway-run-chunk-metadata.mts";
 import { createManagedHandoffBuildConfigs } from "./scripts/lib/managed-handoff-build-config.mts";
@@ -530,6 +531,8 @@ function buildCoreDistEntries(pluginIds: readonly string[]): Record<string, stri
     // Published builds lazily import these lifecycle facts from a hashed chunk; update
     // compatibility bridges need a current chunk that still exports them.
     "agents/provider-runtime-lifecycle": "src/agents/provider-runtime-lifecycle.ts",
+    // Shipped pnpm updaters need this export even without a current service caller.
+    "infra/update-global-pnpm-retired": "src/infra/update-global-pnpm-retired.ts",
     "agents/mcp-auth-profile.runtime": "src/agents/mcp-auth-profile.runtime.ts",
     "agents/auth-profiles.runtime": "src/agents/auth-profiles.runtime.ts",
     "agents/model-catalog.runtime": "src/agents/model-catalog.runtime.ts",
@@ -929,6 +932,7 @@ const configs: UserConfig[] = [
       // named entrypoints retain their public .js paths.
       outputOptions: { chunkFileNames: "[name]-[hash].mjs" },
       plugins: [
+        createEmptyCompanionChunksPlugin(),
         createStateSchemaInlinePlugin(),
         createGatewayRunChunkMetadataPlugin(),
         createRuntimeDependencyOwnershipBuildPlugin(),
@@ -1028,7 +1032,8 @@ const configs: UserConfig[] = [
           ? Object.fromEntries(
               Object.entries(runtimeProcessWorkerDependencies).map(([key, source]) => [
                 "worker/" + key,
-                source,
+                // Bare node_modules paths can resolve against an enclosing checkout.
+                path.resolve(repoRoot, source),
               ]),
             )
           : {}),

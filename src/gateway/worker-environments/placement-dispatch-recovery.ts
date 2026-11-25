@@ -64,6 +64,9 @@ export function createPlacementRecoveryActions(
   initialPlacements: readonly WorkerDispatchPlacement[],
 ) {
   const { environments, failure, placements } = deps;
+  const startupClaims = new Map(
+    initialPlacements.map((placement) => [placement.sessionId, placement.turnClaim]),
+  );
   // Retire orphan refs in bounded post-start sweeps, never on readiness or targeted recovery.
   // Completed roots belong to this startup pass; settlement removes new refs itself.
   let orphanCleanupPending: PendingWorkspaceResultOrphanCleanup | undefined;
@@ -109,6 +112,20 @@ export function createPlacementRecoveryActions(
   ): Promise<void> => {
     const environment = environments.get(placement.environmentId);
     if (mode === "restart" && placement.turnClaim) {
+      const current = placement.turnClaim;
+      const interrupted = startupClaims.get(placement.sessionId);
+      // Background startup can reach this session after a worker or remote-exec turn
+      // has been admitted. Only the exact pre-start claim belongs to restart recovery.
+      if (
+        !interrupted ||
+        current.claimId !== interrupted.claimId ||
+        current.runId !== interrupted.runId ||
+        current.generation !== interrupted.generation ||
+        current.owner !== interrupted.owner ||
+        current.ownerEpoch !== interrupted.ownerEpoch
+      ) {
+        return;
+      }
       const claim = projectWorkerSessionTurnClaim(placement);
       if (claim && isExactAttachedEnvironment(environment, placement)) {
         // Retain files before stopping the old worker; this never adopts its execution authority.
@@ -243,6 +260,25 @@ export function createPlacementRecoveryActions(
           await failure.retryFailedTeardown(placement);
         } else if (placement.state === "active") {
           await reconcileActivePlacement(placement, "runtime");
+        } else if (
+          placement.state === "draining" &&
+          !placement.turnClaim &&
+          !facts.moves.has(sessionId)
+        ) {
+          const environment = environments.get(placement.environmentId);
+          const loss = workerDisappearanceError(environment);
+          if (loss) {
+            await failure.failDraining(
+              placement,
+              new Error(
+                `Worker lost; recovery required. Unresolved workspace changes remain unverified. ${loss.message}`,
+              ),
+            );
+          } else if (isExactAttachedEnvironment(environment, placement)) {
+            // Stop can commit draining before its final-save claim. Enroll the existing
+            // file-recovery owner; later sweeps settle it without replaying input.
+            await retainDrainingWorkspace(placement);
+          }
         }
         continue;
       }
@@ -431,8 +467,8 @@ export function createPlacementRecoveryActions(
     }
   };
 
-  // Runtime sweeps must not classify a live dispatch preparation as a crash. They only repair
-  // durable active ownership and retry teardown already fenced by a previous failure.
+  // Runtime sweeps leave live dispatch preparation alone. Session admission excludes live
+  // lifecycle work while interrupted drains rejoin the existing final-save owner.
   const reconcileActive = async (
     environmentId?: string,
     admit: WorkerPlacementRecoveryAdmission = admitRecovery,

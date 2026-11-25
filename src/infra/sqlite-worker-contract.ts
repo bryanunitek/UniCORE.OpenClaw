@@ -93,10 +93,16 @@ export type SqliteWorkerPreparedBackend<Operations extends SqliteWorkerOperation
     [SQLITE_WORKER_CLOSE_RECEIPT]?(): SqliteWorkerCloseReceipt | undefined;
   };
 
+export type SqliteWorkerExecuteOptions = {
+  signal?: AbortSignal;
+  /** Move producer-owned binary fields without serializing their bytes. */
+  transferredInput?: Record<string, Uint8Array<ArrayBuffer>>;
+};
+
 export type SqliteWorkerStore<Operations extends SqliteWorkerOperations> = {
   execute<Key extends keyof Operations>(
     command: { type: Key; input: Operations[Key]["input"] },
-    options?: { signal?: AbortSignal },
+    options?: SqliteWorkerExecuteOptions,
   ): Promise<Operations[Key]["output"]>;
   close(): Promise<void>;
 };
@@ -116,6 +122,7 @@ export type SqliteWorkerRequest = {
   stateDatabasePath?: string;
   databaseAdmissions?: SqliteDatabaseAdmissions;
   timing?: DiagnosticWorkerRequestFields["timing"];
+  transferredInput?: Record<string, Uint8Array<ArrayBuffer>>;
 } & (
   | {
       type: "open";
@@ -195,3 +202,20 @@ export const SqliteWorkerAdmissionTimeoutError = resolveGlobalSingleton(
       }
     },
 );
+
+export type SqliteWorkerAdmissionHandler = (
+  request: SqliteWorkerAdmissionRequest,
+  grant: (beforeRelease?: () => void) => boolean,
+) => void;
+
+export type SqliteWorkerDatabaseAuthority = {
+  /** Canonical identity captured when the database owner was admitted. */
+  databasePath: string;
+  databaseIdentity?: SqliteWorkerRequest["databaseIdentity"];
+  /** Only the broker can identify an initial open of its captured primary database. */
+  coldOpenPath?: string;
+  assertRequest?(): void;
+  assertAccess(): void;
+  assertCreate?(databasePath: string): void;
+  acquireSchema(): { assertCurrent(): void; release(): void };
+};

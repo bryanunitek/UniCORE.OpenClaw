@@ -15,7 +15,7 @@ import {
 } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { makeProviderModelFixture } from "../../test-helpers/provider-model-fixture.js";
 import { transformTransportMessages } from "../../transport-message-transform.js";
-import { normalizeAssistantReplayContent } from "../replay-history.js";
+import { normalizeAssistantReplayContent } from "../replay-history-generic.js";
 import { classifyEmbeddedAgentRunResultForModelFallback } from "../result-fallback-classifier.js";
 import {
   markEmbeddedRunAuthProfileSuccess,
@@ -153,6 +153,20 @@ describe("terminal resolution", () => {
       }
     },
   );
+
+  it("preserves a returned saved-state conflict after partial output", async () => {
+    const assistant = textAssistant("Preparing delivery.");
+    assistant.stopReason = "error";
+    assistant.errorCode = "item_conflict";
+    assistant.errorMessage = "Saved conversation state rejected";
+    const resolved = await resolveTerminal({
+      assistant,
+      attemptOverrides: { assistantTexts: ["Preparing delivery."] },
+      runParams: { messageChannel: "internal" },
+    });
+    expectComplete(resolved);
+    expect(resolved.result.meta.error).toMatchObject({ code: "item_conflict" });
+  });
 
   it("keeps real internal provider failures visible", async () => {
     const resolved = await resolveTerminal({

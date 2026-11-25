@@ -29,7 +29,6 @@ import {
   isOpenClawMessageToolMirrorAssistantMessage,
   isTranscriptOnlyOpenClawAssistantMessage,
 } from "../shared/transcript-only-openclaw-assistant.js";
-import { projectAssistantCommentaryFallbacks } from "./chat-display-projection.commentary.js";
 import {
   DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS,
   extractAssistantTextForSilentCheck,
@@ -271,7 +270,10 @@ function isPureStreamErrorFallbackAssistantMessage(message: Record<string, unkno
   );
 }
 
-function hasVisibleAssistantDisplayContent(message: Record<string, unknown>): boolean {
+function hasVisibleAssistantDisplayContent(
+  message: Record<string, unknown>,
+  maxChars = Number.MAX_SAFE_INTEGER,
+): boolean {
   if (
     message.role !== "assistant" ||
     message.display === false ||
@@ -279,7 +281,7 @@ function hasVisibleAssistantDisplayContent(message: Record<string, unknown>): bo
   ) {
     return false;
   }
-  const sanitized = sanitizeChatHistoryMessage(message, Number.MAX_SAFE_INTEGER).message as Record<
+  const sanitized = sanitizeChatHistoryMessage(message, maxChars).message as Record<
     string,
     unknown
   >;
@@ -306,6 +308,32 @@ function hasVisibleAssistantReplyText(message: Record<string, unknown>): boolean
     const visible = text.trim();
     return visible.length > 0 && visible !== STREAM_ERROR_FALLBACK_TEXT;
   });
+}
+
+function isCompletedAssistantMessage(message: Record<string, unknown>): boolean {
+  return (
+    message.role === "assistant" &&
+    (message.stopReason === "stop" || message.stopReason === "length")
+  );
+}
+
+/** Sanitized reasoning is display material without being a recovery-completing answer. */
+function hasAssistantHistoryMaterial(message: Record<string, unknown>): boolean {
+  return (
+    hasVisibleAssistantReplyText(message) ||
+    hasAssistantDisplayableNonTextContent(message) ||
+    hasTranscriptMediaFacts(message) ||
+    (Array.isArray(message.content) &&
+      message.content.some((block) => {
+        const entry = asOptionalRecord(block);
+        return (
+          isAssistantInternalReasoningContentType(entry?.type) &&
+          [entry?.thinking, entry?.text].some(
+            (value) => typeof value === "string" && value.trim().length > 0,
+          )
+        );
+      }))
+  );
 }
 
 function isDiagnosticOnlyAssistantError(value: unknown): boolean {
@@ -392,21 +420,13 @@ export function createChatHistoryRecoveryProjection(options?: ChatHistoryRecover
       pendingIndexes.push(index);
       return;
     }
-    const hasVisibleAssistant = hasVisibleAssistantDisplayContent(message);
-    if (
-      message.role === "assistant" &&
-      (message.stopReason === "stop" || message.stopReason === "length") &&
-      !hasVisibleAssistant &&
-      !unseenPending &&
-      pendingIndexes.length === 0 &&
-      // Commentary is not a final answer, but its fallback owner may retain it.
-      (!options?.includeCommentaryFallbacks ||
-        projectAssistantCommentaryFallbacks(message, Number.MAX_SAFE_INTEGER).fallbacks.length ===
-          0)
-    ) {
-      messages.pop();
-      return;
-    }
+    // Recovery matching needs the full reply; ordinary visibility checks use the preview bound.
+    const hasVisibleAssistant = hasVisibleAssistantDisplayContent(
+      message,
+      unseenPending || pendingIndexes.length > 0
+        ? Number.MAX_SAFE_INTEGER
+        : (options?.maxChars ?? DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS),
+    );
     if ((!unseenPending && pendingIndexes.length === 0) || !hasVisibleAssistant) {
       return;
     }
@@ -519,11 +539,7 @@ function projectEmptyAssistantErrorMessages(
 
 type ChatHistoryRecoveryOptions = Pick<
   ChatDisplayProjectionOptions,
-  | "maxChars"
-  | "stripEnvelope"
-  | "assistantErrorPending"
-  | "subagentCoordination"
-  | "includeCommentaryFallbacks"
+  "maxChars" | "stripEnvelope" | "assistantErrorPending" | "subagentCoordination"
 >;
 
 export function prepareChatHistoryRecoveryMessages(
@@ -602,10 +618,18 @@ export function projectChatDisplayMessagesWithState(
       }
     }
   }
-  // Recovery already admitted records and consumed assistant display content.
-  const sanitizedMessages = sanitizeChatHistoryMessages(projectedErrors, Number.MAX_SAFE_INTEGER, {
+  // TTS hashes and delivery deduplication compare complete normalized text.
+  // Ordinary previews must be bounded before sanitation parses their Markdown.
+  const normalizationMaxChars = projectedErrors.some(
+    (message) => message.openclawTtsSupplement || isTranscriptOnlyOpenClawAssistantMessage(message),
+  )
+    ? Number.MAX_SAFE_INTEGER
+    : (options?.maxChars ?? DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS);
+  const sanitizedMessages = sanitizeChatHistoryMessages(projectedErrors, normalizationMaxChars, {
     includeCommentaryFallbacks: options?.includeCommentaryFallbacks,
-  });
+  }).filter(
+    (message) => !isCompletedAssistantMessage(message) || hasAssistantHistoryMaterial(message),
+  );
   const commentaryFallbacksObserved =
     options?.includeCommentaryFallbacks === true &&
     sanitizedMessages.some(

@@ -52,6 +52,7 @@ import {
   authorizeOperatorScopesForRequiredScope,
 } from "../method-scopes.js";
 import { authorizeGatewaySessionCreation, resolveCreatorSandbox } from "../operator-role-policy.js";
+import { filterProjectsForRequester, projectRequesterForClient } from "../project-access.js";
 import { searchRemoteProjects } from "../project-github-search.js";
 import { resolveOperatorSessionCreation } from "../session-creation-provenance.js";
 import { resolveSessionCreateAgentId } from "../session-request-agent.js";
@@ -66,11 +67,14 @@ import {
   assertMemoryProjectStoresCurrent,
   loadProjectRecentCandidates,
   loadProjectSessionStore,
+  ProjectListingChangedError,
   readMemoryProjectStores,
-  type MemoryProjectStores,
 } from "./projects-session-store.js";
 import type { GatewayRequestHandlers } from "./types.js";
 import { assertValidParams, defineValidatedGatewayHandler } from "./validation.js";
+
+// Config republications are rare; repeated races mean the caller should try again later.
+const PROJECTS_LIST_ATTEMPTS = 3;
 
 function projectCheckoutError(error: unknown) {
   return errorShape(
@@ -138,24 +142,29 @@ export const projectsHandlers: GatewayRequestHandlers = {
       return;
     }
     const diagnostics = startProjectsListDiagnostics(context);
-    const cfg = context.getRuntimeConfig();
-    const defaultRepository = configuredDefaultRepository(cfg);
-    const requesterProfileId = client?.authenticatedUserProfile?.profileId;
-    const requesterUserId = client?.authenticatedUserId;
-    const assertCurrent = () => {
-      if (
-        client?.authenticatedUserProfile?.profileId !== requesterProfileId ||
-        client?.authenticatedUserId !== requesterUserId ||
-        context.getRuntimeConfig() !== cfg
-      ) {
-        throw new Error("Project access changed while preparing the listing. Retry the request.");
-      }
-    };
-    const list = async (
-      memoryStores: MemoryProjectStores,
-      assertMemoryCurrent: (keys: ReadonlySet<string>) => void,
-    ) => {
-      const registryProjects = await listProjectRegistry(cfg);
+    // Each attempt binds one config publication; a race restarts the read instead of failing it.
+    const list = async () => {
+      const cfg = context.getRuntimeConfig();
+      const defaultRepository = configuredDefaultRepository(cfg);
+      const requesterProfileId = client?.authenticatedUserProfile?.profileId;
+      const requesterUserId = client?.authenticatedUserId;
+      const assertCurrent = () => {
+        if (
+          client?.authenticatedUserProfile?.profileId !== requesterProfileId ||
+          client?.authenticatedUserId !== requesterUserId ||
+          context.getRuntimeConfig() !== cfg
+        ) {
+          throw new ProjectListingChangedError();
+        }
+      };
+      const memoryStores = readMemoryProjectStores(assertCurrent);
+      const assertMemoryCurrent = (keys: ReadonlySet<string>) =>
+        assertMemoryProjectStoresCurrent(memoryStores, keys, assertCurrent);
+      const registryProjects = await filterProjectsForRequester(
+        cfg,
+        await listProjectRegistry(cfg),
+        projectRequesterForClient(client),
+      );
       diagnostics?.mark("sessions");
       const projects = registryProjects.map(sanitizeProjectRecord);
       const canWrite = () =>
@@ -173,9 +182,7 @@ export const projectsHandlers: GatewayRequestHandlers = {
         } while (projection.needsSelectionPreparation({ metadataOnly: true }));
         await projection.prepareMembership();
         if (getSessionRowProjection(context) !== projection || projection.state.cfg !== cfg) {
-          throw new Error(
-            "Session projection changed while preparing the listing. Retry the request.",
-          );
+          throw new ProjectListingChangedError();
         }
         sessions = loadProjectSessionStore(projection, memoryStores);
         store = sessions.store;
@@ -213,9 +220,7 @@ export const projectsHandlers: GatewayRequestHandlers = {
         projection &&
         (getSessionRowProjection(context) !== projection || projection.state.cfg !== cfg)
       ) {
-        throw new Error(
-          "Session projection changed while preparing the listing. Retry the request.",
-        );
+        throw new ProjectListingChangedError();
       }
       recentCandidates?.assertCurrent(recentSessions);
       if (writable && observedProjects) {
@@ -239,7 +244,7 @@ export const projectsHandlers: GatewayRequestHandlers = {
                 agentId ? { id, displayName, source, agentId } : { id, displayName, source },
               ),
           ...(canCreate ? { githubHost: resolveConfiguredGitHubHost(cfg) } : {}),
-          ...(defaultRepository && (writable || canCreate) ? { defaultRepository } : {}),
+          ...(defaultRepository && writable ? { defaultRepository } : {}),
           ...(recents
             ? {
                 recents: writable ? recents : recents.filter((recent) => recent.kind === "project"),
@@ -251,10 +256,24 @@ export const projectsHandlers: GatewayRequestHandlers = {
       );
     };
     try {
-      const stores = readMemoryProjectStores(assertCurrent);
-      await list(stores, (keys) => assertMemoryProjectStoresCurrent(stores, keys, assertCurrent));
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await list();
+          return;
+        } catch (error) {
+          if (!(error instanceof ProjectListingChangedError) || attempt >= PROJECTS_LIST_ATTEMPTS) {
+            throw error;
+          }
+        }
+      }
     } catch (error) {
-      respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, formatErrorMessage(error)));
+      respond(
+        false,
+        undefined,
+        error instanceof ProjectListingChangedError
+          ? errorShape(ErrorCodes.UNAVAILABLE, error.message, { retryable: true })
+          : errorShape(ErrorCodes.UNAVAILABLE, formatErrorMessage(error)),
+      );
     } finally {
       diagnostics?.finish();
     }
@@ -290,6 +309,7 @@ export const projectsHandlers: GatewayRequestHandlers = {
       const options = await resolveSessionProjectCheckoutOptions({
         cfg,
         projectId: params.projectId,
+        requester: projectRequesterForClient(client),
         targetAgentId: selected.agentId,
         resolveSandboxRequired: () =>
           resolveCreatorSandbox(cfg, resolveOperatorSessionCreation(client)) === "required",

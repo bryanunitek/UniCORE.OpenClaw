@@ -114,6 +114,7 @@ async function runDoctorConfigPreflightOperation(
   let postSessionPluginMigration: PreparedPostSessionPluginMigration | undefined;
   let postSessionPluginMigrationPlanBound = false;
   let doctorMediaPersistenceAttempted = false;
+  let inspectedSessionEntryPaths: readonly string[] = [];
   let configSnapshotRead: ConfigPreflightSnapshotRead | undefined;
   const pluginMigrations = createDoctorPluginMigrationPreparation({
     enabled: stateMigrationsRequested,
@@ -319,8 +320,12 @@ async function runDoctorConfigPreflightOperation(
         env: process.env,
         deferSchemaRepair: repair,
         integrityCheck: options.integrityCheck,
+        onInspectedTargets: (targets) => {
+          inspectedSessionEntryPaths = targets.map((target) => target.canonicalPath);
+        },
       }),
     );
+    preflightWarnings.push(...(entryState.warnings ?? []));
     if (!repair && entryState.found > 0) {
       const { SessionStoreMigrationRequiredError } =
         await import("../config/sessions/migration-required.js");
@@ -336,6 +341,7 @@ async function runDoctorConfigPreflightOperation(
       env: process.env,
       retainedPluginIds: pluginMigrations.retainedPluginIds(),
       measure: options.measure,
+      deferPackageRepair: options.deferPluginPackageRepair,
     });
     setActiveDegradedPlugins(convergence.quarantinedPlugins);
     await pluginMigrations.converged(
@@ -412,6 +418,7 @@ async function runDoctorConfigPreflightOperation(
               doctorOnlyStateMigrations: options.doctorOnlyStateMigrations,
               invocationPurpose: options.invocationPurpose,
               integrityCheck: options.integrityCheck,
+              inspectedSessionEntryPaths,
               ...(options.agentDatabaseMigrationDiscovery
                 ? { agentDatabaseMigrationDiscovery: options.agentDatabaseMigrationDiscovery }
                 : {}),
@@ -456,12 +463,13 @@ async function runDoctorConfigPreflightOperation(
       ),
     );
     const { repairLegacySessionEntryStates } = await import("./doctor-session-delivery-state.js");
-    await repairLegacySessionEntryStates({
+    const entryState = await repairLegacySessionEntryStates({
       apply: true,
       cfg: automaticConfigRepair?.config ?? baseConfig,
       env: process.env,
       integrityCheck: options.integrityCheck,
     });
+    preflightWarnings.push(...(entryState.warnings ?? []));
   }
   if (stateDirMigrations && options.doctorOnlyStateMigrations === true) {
     const { retireDoctorA2uiWidgets } = await import("./doctor-a2ui-widgets.js");

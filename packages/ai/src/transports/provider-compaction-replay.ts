@@ -1,4 +1,4 @@
-import type { AssistantMessage, Model } from "@openclaw/llm-core";
+import type { AssistantHistoryMessage, Model } from "@openclaw/llm-core";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveNewestAnthropicCompaction } from "./anthropic-compaction-replay.js";
 import { resolveAnthropicServerCompactionPlan } from "./anthropic-payload-policy.js";
@@ -19,7 +19,10 @@ export {
   stripCompactionReplayCheckpointInPlace,
 } from "./provider-compaction-checkpoint.js";
 
-export { CompactionReplayRefreshRequiredError } from "./openai-responses-compaction-replay.js";
+export {
+  CompactionReplayRefreshRequiredError,
+  readOpenAIResponsesItemRecoveryAnchor,
+} from "./openai-responses-compaction-replay.js";
 
 type ReplayIdentity = { sessionId?: string; enabled?: boolean };
 type ReplayMessage = { role: string };
@@ -32,7 +35,7 @@ type ReplayPressureEstimator = {
 
 function isAssistantReplayMessage<T extends ReplayMessage>(
   message: T,
-): message is T & AssistantMessage {
+): message is T & AssistantHistoryMessage {
   return message.role === "assistant";
 }
 
@@ -62,7 +65,9 @@ function resolveCompactionSource<T extends ReplayMessage>(
   const selected = (() => {
     if (OPENAI_RESPONSES_APIS.has(model.api)) {
       const responses = resolveNewestOpenAIResponsesCompactionReplay(assistants, model, identity);
-      return responses ? { family: "responses" as const, ...responses } : undefined;
+      return responses && responses.mode !== "item-recovery"
+        ? { family: "responses" as const, ...responses }
+        : undefined;
     }
     if (identity.enabled !== true) {
       return undefined;
@@ -249,10 +254,10 @@ export function resolveCompactionReplayPressure<T extends ReplayMessage>(
 }
 
 /** Preserve the covered prefix and reindex checkpoints after known content removals. */
-export function replaceCompactionReplayOwnerContent(
-  message: AssistantMessage,
-  content: AssistantMessage["content"],
-): AssistantMessage {
+export function replaceCompactionReplayOwnerContent<T extends AssistantHistoryMessage>(
+  message: T,
+  content: AssistantHistoryMessage["content"],
+): T {
   const next = { ...message, content };
   const replay = message.providerReplay;
   if (!isCompactionReplayCheckpoint(replay)) {

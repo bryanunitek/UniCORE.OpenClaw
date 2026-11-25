@@ -24,6 +24,7 @@ import { createNoopLogger } from "../service.test-harness.js";
 import type { CronServiceDeps } from "../service/state.js";
 import {
   withCompletionFixture,
+  readConversationMessages,
   installCompletionChannel,
   expectDeliveryWarning,
   PNG,
@@ -288,7 +289,7 @@ it("blocks workspace-only images beside the session store", () =>
     expect(await fixture.records()).toHaveLength(0);
   }));
 
-it("does not prepare media when the source generation changes while waiting", () =>
+it("waits for a transcript change before preparing media for the current conversation", () =>
   withCompletionFixture(async (fixture) => {
     const entered = createDeferredCore();
     const finish = createDeferredCore();
@@ -312,8 +313,21 @@ it("does not prepare media when the source generation changes while waiting", ()
       expect(await fixture.records()).toEqual([]);
       finish.resolve();
       await mutation;
-      await expect(commit).resolves.toMatchObject({ ok: false });
-      expect(await fixture.records()).toEqual([]);
+      await expect(commit).resolves.toMatchObject({ ok: true });
+      const currentMessages = await readConversationMessages(fixture.scope);
+      expect(currentMessages).toHaveLength(1);
+      expect(readAssistantDisplayContent(readTranscriptEventMessage(currentMessages[0]))).toEqual([
+        { type: "text", text: "Example report" },
+        expect.objectContaining({ type: "image", alt: "report.png" }),
+      ]);
+      expect(await fixture.records()).toMatchObject([
+        {
+          record: {
+            messageId: readTranscriptEventId(currentMessages[0]),
+            retentionClass: "history",
+          },
+        },
+      ]);
       expect(await fixture.messages()).toEqual([]);
       expect(fixture.updates()).toBe(0);
     } finally {
@@ -321,3 +335,44 @@ it("does not prepare media when the source generation changes while waiting", ()
       await Promise.all([mutation, commit]);
     }
   }));
+
+it.each(["sessionRoot", "spawnedWorkspaceDir"] as const)(
+  "delivers current-session media from its %s without admitting sibling workspaces",
+  (workspaceField) =>
+    withCompletionFixture(async (fixture, state) => {
+      const workspace = state.statePath("worktrees", "selected");
+      const image = path.join(workspace, "selected.png");
+      const sibling = state.statePath("worktrees", "sibling", "private.png");
+      for (const source of [image, sibling]) {
+        await fs.mkdir(path.dirname(source), { recursive: true });
+        await fs.writeFile(source, PNG);
+      }
+      await replaceSessionEntry(fixture.scope, {
+        sessionId: fixture.scope.sessionId,
+        lifecycleRevision: "report-generation",
+        updatedAt: 1,
+        permissionMode: "workspace",
+        [workspaceField]: workspace,
+      });
+      fixture.params.cfgWithAgentDefaults.tools = { fs: { workspaceOnly: true } };
+      fixture.params.deliveryPayloads = [
+        { text: "After", mediaUrls: [image, sibling, fixture.payload.mediaUrl!] },
+      ];
+      await expect(fixture.commit()).resolves.toMatchObject({
+        ok: true,
+      });
+      const messages = await fixture.messages();
+      expect(messages).toHaveLength(1);
+      expect(readAssistantDisplayContent(readTranscriptEventMessage(messages[0]))).toEqual([
+        { type: "text", text: "After" },
+        expect.objectContaining({ type: "image", alt: "selected.png" }),
+        expect.objectContaining({ type: "attachment_error" }),
+        expect.objectContaining({ type: "attachment_error" }),
+      ]);
+      const records = await fixture.records();
+      expect(records).toHaveLength(1);
+      expect(await fixture.downloadAttachment(records[0]!.record.attachmentId)).toMatchObject({
+        type: "image",
+      });
+    }),
+);

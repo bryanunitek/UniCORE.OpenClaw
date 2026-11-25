@@ -15,7 +15,7 @@ import { UpdateRequesterRevokedError } from "./update-requester-authority.js";
 import { isFailedUpdateStep } from "./update-run-step.js";
 import { reportUpdateStepCompletion, runStep } from "./update-runner-command.js";
 import { settleGitUpdateCleanup } from "./update-runner-git-cleanup.js";
-import { gitCleanCheckArgs } from "./update-runner-git-commands.js";
+import { gitCleanCheckArgs, resolveGitUpdateCommandEnv } from "./update-runner-git-commands.js";
 import {
   readCurrentGitUpdateRecovery,
   recordGitRollbackOutcome,
@@ -29,7 +29,7 @@ import {
   runGitCleanCheckStep,
   readGitRollbackPreservation,
   runGitRollbackSteps,
-  runGitUpstreamStep,
+  runGitUpstreamSteps,
 } from "./update-runner-git-steps.js";
 import {
   fetchGitUpdateTarget,
@@ -417,7 +417,7 @@ export async function updateGitCheckout(params: {
         beforeGitStaging: opts.beforeGitStaging,
         needsCheckoutMain,
         timeoutMs,
-        defaultCommandEnv,
+        defaultCommandEnv: resolveGitUpdateCommandEnv(defaultCommandEnv),
         steps,
         beforeCandidate: inspectTarget,
         validateCandidate: opts.validateCandidate,
@@ -525,19 +525,13 @@ export async function updateGitCheckout(params: {
       return await rollbackError("checkout-failed");
     }
     createdDevBranchDuringUpdate = activateBranch && preflight.localDevBranchExists === false;
-    if (createdDevBranchDuringUpdate && preflight.selectedDevUpstream) {
-      const upstreamArgs = [
-        "git",
-        "-C",
-        gitRoot,
-        "branch",
-        "--set-upstream-to",
+    if (createdDevBranchDuringUpdate) {
+      const upstreamStep = await runGitUpstreamSteps(
+        workStep("git-set-upstream", [], gitRoot),
         preflight.selectedDevUpstream,
-        DEV_BRANCH,
-      ];
-      const upstreamOptions = workStep("git-set-upstream", upstreamArgs, gitRoot);
-      const upstreamStep = await runGitUpstreamStep(upstreamOptions);
-      if (isFailedUpdateStep(upstreamStep)) {
+        preflight.selectedDevSource,
+      );
+      if (upstreamStep && isFailedUpdateStep(upstreamStep)) {
         return await rollbackError("checkout-failed");
       }
     }

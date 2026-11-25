@@ -213,6 +213,8 @@ Apply narrow mutations without freeform page surgery:
 
 Both accept `--source-id`, `--contradiction`, `--question` (each repeatable), `--confidence <n>` (0-1), and `--status <status>`. `apply metadata` also accepts `--clear-confidence` to remove a stored confidence value. This is the supported way to evolve wiki pages so managed generated blocks stay intact.
 
+Refreshing a synthesis without `--status` preserves its existing status. New synthesis pages default to `active`; an explicit `--status` sets or replaces the value.
+
 For `apply synthesis`, pass the summary with `--body <text>` or `--body-file <path>`.
 Body files must be regular files containing nonempty UTF-8 text. Symlinks to
 regular files are supported. FIFOs and other special files, blank files, and
@@ -259,7 +261,7 @@ Export files and existing source pages must resolve to regular files. Named pipe
 and other special files are rejected without waiting for data. Replace the affected
 path with a regular file and retry.
 
-Re-imports preserve handwritten Notes, including literal marker examples inside a complete Notes block. If a Notes marker is missing, restore it before retrying; the import leaves the affected page unchanged.
+Re-imports preserve handwritten Notes, including literal marker examples inside a complete Notes block. Markers inside transcript code blocks or inline code remain part of the transcript and do not prevent it from refreshing. If a Notes marker is missing, restore it before retrying; the import leaves the affected page unchanged.
 
 ### `wiki chatgpt rollback <run-id>`
 

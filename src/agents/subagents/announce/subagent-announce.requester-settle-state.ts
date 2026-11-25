@@ -4,7 +4,10 @@ import type {
   RequesterSettleWakeState,
   SubagentRunRecord,
 } from "../registry/subagent-registry.types.js";
-import { isSubagentObligationRetired } from "../registry/subagent-requester-settle-identity.js";
+import {
+  isRequesterYieldCohortMember,
+  isSubagentObligationRetired,
+} from "../registry/subagent-requester-settle-identity.js";
 import { isSameSubagentRun, isSameSubagentRunOwner } from "../registry/subagent-run-generation.js";
 import { hasSubagentRunEnded } from "../registry/subagent-run-liveness.js";
 import { finalizeRequesterFinalAttachment } from "../requester-final-attachment.js";
@@ -12,8 +15,18 @@ import type { SubagentAnnounceDeliveryResult } from "./subagent-announce-dispatc
 
 export type RequesterSettleWakeBatchState = Omit<RequesterSettleWakeState, "retireAfterSettle">;
 
-export const REQUESTER_SETTLE_WAKE_MAX_ATTEMPTS = 3;
+const REQUESTER_SETTLE_WAKE_MAX_ATTEMPTS = 3;
 const REQUESTER_SETTLE_WAKE_RETRY_DELAYS_MS = [30_000, 120_000] as const;
+
+export function captureRequesterWakeGeneration(state: RequesterSettleWakeState) {
+  const generation = state.rearmGeneration;
+  const batchRunIds = state.requesterYieldBatch ? state.batchRunIds : undefined;
+  const hasCurrentWake = (entry: SubagentRunRecord | undefined): entry is SubagentRunRecord =>
+    entry?.requesterSettleWake !== undefined &&
+    entry.requesterSettleWake.rearmGeneration === generation &&
+    (!batchRunIds?.length || isRequesterYieldCohortMember(entry, batchRunIds, generation));
+  return { generation, hasCurrentWake };
+}
 
 export function isRequesterSettleMemberReady(entry: SubagentRunRecord): boolean {
   return (
@@ -27,25 +40,17 @@ export function needsRequesterSettleFindings(entry: SubagentRunRecord): boolean 
   return entry.delivery?.status !== "delivered";
 }
 
-/**
- * Only a known missing result, or an effect-free run whose transcript write was
- * rejected, may mint another public continuation; private retries reconcile.
- */
+/** Delivery classification owns replay safety; every retryable result retains a bounded wake. */
 export function resolveRequesterSettleRetryState(params: {
   state: RequesterSettleWakeBatchState;
   delivery: SubagentAnnounceDeliveryResult;
   attemptCount: number;
-  parentOnly: boolean;
   now: number;
 }): RequesterSettleWakeBatchState | undefined {
-  const { state, delivery, attemptCount, parentOnly } = params;
+  const { state, delivery, attemptCount } = params;
   const retryDelay = REQUESTER_SETTLE_WAKE_RETRY_DELAYS_MS[attemptCount - 1];
   if (
     delivery.disposition !== "retryable" ||
-    (!parentOnly &&
-      delivery.reason !== "visible_reply_missing" &&
-      delivery.reason !== "requester_transcript_conflict") ||
-    delivery.reason === "requester_abandoned" ||
     attemptCount >= REQUESTER_SETTLE_WAKE_MAX_ATTEMPTS ||
     retryDelay === undefined
   ) {
@@ -61,10 +66,16 @@ export function resolveRequesterSettleRetryState(params: {
 }
 
 type RequesterSettleWakeBatchCallbacks = {
+  recordRequesterDelivery?: (
+    batch: readonly SubagentRunRecord[],
+    fact: NonNullable<NonNullable<SubagentRunRecord["delivery"]>["requesterDelivery"]>,
+    onPublished: (entries: readonly SubagentRunRecord[]) => void,
+  ) => Promise<void>;
   transitionBatch: (
     batch: readonly SubagentRunRecord[],
     state: RequesterSettleWakeBatchState,
     onPublished?: (entries: readonly SubagentRunRecord[]) => void,
+    requesterDelivery?: NonNullable<SubagentRunRecord["delivery"]>["requesterDelivery"],
   ) => void | Promise<void>;
   completeBatch: (
     batch: readonly SubagentRunRecord[],
@@ -145,6 +156,7 @@ export function readSharedBatchState(
     ...(source?.progressOperationId ? { progressOperationId: source.progressOperationId } : {}),
     ...(source?.pauseNotice ? { pauseNotice: source.pauseNotice } : {}),
     ...(source?.batchRunIds ? { batchRunIds: [...source.batchRunIds] } : {}),
+    ...(source?.requesterRunId ? { requesterRunId: source.requesterRunId } : {}),
     ...(states.some((state) => state.requesterYieldBatch === true)
       ? { requesterYieldBatch: true }
       : {}),
@@ -235,4 +247,9 @@ export function resolveRequesterSettlePolicy(
   const requireVisibleReply =
     requesterYielded && !hasPrivateRows && completionRows.some(needsRequesterSettleFindings);
   return { privateRows, requireVisibleReply, parentOnly, requesterBinding, admissionMarker };
+}
+
+/** The bounded dispatch budget does not limit receipt-only settlement. */
+export function hasExhaustedRequesterSettleAttempts(state: RequesterSettleWakeState): boolean {
+  return state.status === "pending" && state.attemptCount >= REQUESTER_SETTLE_WAKE_MAX_ATTEMPTS;
 }
