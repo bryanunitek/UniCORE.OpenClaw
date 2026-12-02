@@ -1,7 +1,6 @@
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
@@ -11,7 +10,6 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 afterEach(() => {
   vi.restoreAllMocks();
-  syncBuiltinESMExports();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.doUnmock("../../scripts/release-ci-summary.mjs");
@@ -26,7 +24,8 @@ describe("release readiness consumes receipt-backed recovery", () => {
     "dispatches only with current recovery authority (revoked=%s)",
     async (revoke) => {
       vi.resetModules();
-      const { recoveryConsumptionFixture } = await import("./receipt-recovery.test-support.js");
+      const { recoveryConsumptionFixture } =
+        await import("./release-evidence-consumption.test-support.js");
       const { verifyOriginalReceiptQualification } =
         await import("../../scripts/full-release-receipt-recovery.mjs");
       const f = recoveryConsumptionFixture();
@@ -130,7 +129,6 @@ describe("release readiness consumes receipt-backed recovery", () => {
         }
         return runGh(args);
       });
-      syncBuiltinESMExports();
       vi.doMock("../../scripts/release-ci-summary.mjs", async (importOriginal) => ({
         ...(await importOriginal<typeof import("../../scripts/release-ci-summary.mjs")>()),
         createReleaseEvidenceClient: () => f.client,

@@ -81,7 +81,7 @@ NODE_24_MIN_MINOR=16
 NODE_24_MIN_PATCH=0
 NODE_26_MIN_MINOR=1
 NODE_26_MIN_PATCH=0
-NODE_SUPPORTED_VERSION_LABEL="24.22.1+ or 26.12.1+"
+NODE_SUPPORTED_VERSION_LABEL="24.16.0+ on 24.x or 26.1.0+"
 
 ORIGINAL_PATH="${PATH:-}"
 
@@ -553,6 +553,7 @@ show_install_plan() {
     fi
     if [[ "$INSTALL_METHOD" == "git" ]]; then
         ui_kv "Git directory" "$GIT_DIR"
+        ui_info "Git installs compile OpenClaw locally. For a prebuilt installation on a small host, use --install-method npm."
         ui_kv "Git update" "$GIT_UPDATE"
     fi
     if [[ -n "$detected_checkout" ]]; then
@@ -644,12 +645,14 @@ run_with_spinner() {
     fi
 }
 
+# Quiet steps hide output, so they never read the terminal. A terminal stdin
+# under sudo-rs use_pty with redirected output stops apt with SIGTTOU (#203460).
 run_quiet_step() {
     local title="$1"
     shift
 
     if [[ "$VERBOSE" == "1" ]]; then
-        run_with_spinner "$title" "$@"
+        run_with_spinner "$title" "$@" < /dev/null
         return $?
     fi
 
@@ -662,18 +665,14 @@ run_quiet_step() {
         local log_quoted=""
         printf -v cmd_quoted '%q ' "$@"
         printf -v log_quoted '%q' "$log"
-        run_with_spinner "$title" bash -c "${cmd_quoted}>${log_quoted} 2>&1" || cmd_exit=$?
+        run_with_spinner "$title" bash -c "${cmd_quoted}</dev/null >${log_quoted} 2>&1" || cmd_exit=$?
         if (( cmd_exit == 0 )); then
             return 0
         fi
     else
         # Keep users informed even when gum spinner cannot run (for example shell functions).
         ui_info "${title}"
-        if needs_stdin_isolation; then
-            "$@" < /dev/null >"$log" 2>&1 || cmd_exit=$?
-        else
-            "$@" >"$log" 2>&1 || cmd_exit=$?
-        fi
+        "$@" < /dev/null >"$log" 2>&1 || cmd_exit=$?
         if (( cmd_exit == 0 )); then
             return 0
         fi
@@ -987,7 +986,7 @@ run_npm_global_install() {
         local log_quoted=""
         printf -v cmd_quoted '%q ' "${cmd[@]}"
         printf -v log_quoted '%q' "$log"
-        run_with_spinner "Installing OpenClaw package" bash -c "${cmd_quoted}>${log_quoted} 2>&1" || install_status=$?
+        run_with_spinner "Installing OpenClaw package" bash -c "${cmd_quoted}</dev/null >${log_quoted} 2>&1" || install_status=$?
     else
         ui_info "Installing OpenClaw package"
         "${cmd[@]}" < /dev/null >"$log" 2>&1 || install_status=$?
@@ -1287,7 +1286,7 @@ Options:
   --bun-path <absolute path>          Use an existing OpenClaw Bun fork executable
   --beta                               Use beta if available, else latest
   --git-dir, --dir <path>             Checkout directory (default: ~/openclaw)
-  --no-git-update                      Skip git pull for existing checkout
+  --no-git-update                     Skip rebasing local main (Git fetches can still occur)
   --no-onboard                          Skip onboarding (non-interactive)
   --no-prompt                           Disable prompts (required in CI/automation)
   --verify                              Run a post-install smoke verify
@@ -1522,7 +1521,8 @@ install_homebrew() {
                 exit 1
             fi
             ui_info "Homebrew not found, installing"
-            run_quiet_step "Installing Homebrew" run_remote_bash "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh" || return $?
+            # Interactive: Homebrew asks for the admin password and confirmation on the terminal.
+            run_with_safe_stdin run_remote_bash "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh" || return $?
 
             # Add Homebrew to PATH for this session
             if [[ -f "/opt/homebrew/bin/brew" ]]; then
@@ -1612,8 +1612,8 @@ node_version_is_supported() {
     node_version_components_are_supported "$major" "$minor" "$patch"
 }
 
-# Fallback covers latest and extended-stable until both defaults publish relaxed engines.
-NODE_PACKAGE_ENGINE=">=24.22.1 <25 || >=26.12.1"
+# Unknown package metadata must not trigger a download for a recommendation alone.
+NODE_PACKAGE_ENGINE=">=24.16.0 <25 || >=26.1.0"
 
 node_components_satisfy_package_engine() {
     local major="$1" minor="$2" patch="$3" range="$4"
@@ -2004,10 +2004,6 @@ ensure_macos_default_node_active() {
         return 0
     fi
 
-    local active_path active_version
-    active_path="$(command -v node 2>/dev/null || echo "not found")"
-    active_version="$(node -v 2>/dev/null || echo "missing")"
-
     if [[ -z "$brew_node_prefix" || ! -x "${brew_node_prefix}/bin/node" ]]; then
         ui_error "Homebrew ${NODE_BREW_FORMULA} is not installed on disk"
         echo "The previous 'brew install' step appears to have failed."
@@ -2015,9 +2011,9 @@ ensure_macos_default_node_active() {
         return 1
     fi
 
-    ui_error "Node.js v${NODE_DEFAULT_MAJOR} was installed but this shell is using ${active_version} (${active_path})"
-    echo "Add this to your shell profile and restart shell:"
-    echo "  export PATH=\"${brew_node_prefix}/bin:\$PATH\""
+    # Homebrew's node is first on PATH here, so a rejected runtime is a stale keg, not a shadowing one.
+    ui_error "Homebrew ${NODE_BREW_FORMULA} $(node -v 2>/dev/null || echo "missing") does not meet OpenClaw's Node.js requirement (${NODE_PACKAGE_ENGINE})"
+    echo "Run 'brew update && brew upgrade ${NODE_BREW_FORMULA}', then rerun the installer."
     return 1
 }
 
@@ -2145,6 +2141,7 @@ check_node() {
         NODE_VERSION="$(node_major_version || true)"
         if node_binary_is_supported node; then
             ui_success "Node.js v$(node -v | cut -d'v' -f2) found"
+            warn_node_security_patch "$(node -v)"
             print_active_node_paths || true
             return 0
         else
@@ -2733,12 +2730,13 @@ warn_shell_path_missing_dir() {
         managed_node_bin=""
         managed_node_home_form=""
     fi
-    local shell_name="${SHELL:-}" quoted_dir fish_dir
+    local shell_name="${SHELL:-}" quoted_dir fish_dir quote_escape="'\\''"
     shell_name="${shell_name##*/}"
     # Keep path bytes literal, including history expansion in interactive Bash.
     quoted_dir="${managed_node_bin:-$dir}"
     fish_dir="$quoted_dir"
-    quoted_dir="${quoted_dir//\'/\'\\\'\'}"
+    # Bash 3.2 reinterprets inline quote escapes in pattern replacements.
+    quoted_dir="${quoted_dir//\'/$quote_escape}"
     quoted_dir="'$quoted_dir'"
     fish_dir="${fish_dir//\\/\\\\}"
     fish_dir="${fish_dir//\"/\\\"}"
@@ -3007,6 +3005,11 @@ install_openclaw_from_git() {
     fi
 
     ensure_node "$repo_dir" || return $?
+    # Older checkouts own different build budgets and may have no standalone check.
+    local memory_check="$repo_dir/scripts/lib/tsdown-memory-admission.mts"
+    if [[ -f "$memory_check" ]]; then
+        node "$memory_check" || return $?
+    fi
     ensure_pnpm "$repo_dir"
 
     local install_lockfile_flag
@@ -3396,7 +3399,11 @@ is_installer_git_wrapper() {
     IFS= read -r first < "$wrapper" || return 1
     second="$(sed -n '2p' "$wrapper")"; third="$(sed -n '3p' "$wrapper")"; fourth="$(sed -n '4p' "$wrapper")"
     [[ "$first" == "#!/usr/bin/env bash" && "$second" == "set -euo pipefail" && -z "$fourth" ]] || return 1
-    case "$third" in "exec "*"/dist/entry.js \"\$@\"") return 0 ;; *) return 1 ;; esac
+    # `openclaw update` points a Git install's wrapper at the release launcher.
+    case "$third" in
+        "exec "*"/dist/entry.js \"\$@\"" | "exec "*"/git-install/openclaw-launcher.mjs \"\$@\"") return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 prepare_git_wrapper_backup_for_npm() {

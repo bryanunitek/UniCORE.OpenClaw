@@ -10,11 +10,15 @@ import {
   validateMessageActionParams,
   validateSendParams,
 } from "../../../packages/gateway-protocol/src/index.js";
-import { sendDurableMessageBatchCore } from "../../channels/message/runtime.js";
+import {
+  durableMessageBatchMayHaveReachedRecipient,
+  sendDurableMessageBatchCore,
+} from "../../channels/message/runtime.js";
 import { dispatchChannelMessageAction } from "../../channels/plugins/message-action-dispatch.js";
 import { resolveChannelThreadAddressing } from "../../channels/thread-addressing.js";
 import { createChannelPartialDeliveryError } from "../../channels/turn/partial-delivery-error.js";
 import { createOutboundSendDeps } from "../../cli/deps.js";
+import { selectLiveRuntimeConfig } from "../../config/runtime-snapshot.js";
 import { resolveOutboundChannelPlugin } from "../../infra/outbound/channel-resolution.js";
 import { resolveImplicitMessageActionTarget } from "../../infra/outbound/message-action-normalization.js";
 import {
@@ -68,10 +72,10 @@ import { withMessageOperationRoute } from "./message-operation-route.js";
 import { respondError } from "./response.js";
 import {
   resolveGatewayOutboundTarget,
-  resolveMessageActionRuntimeConfig,
   resolveRequestedChannel,
 } from "./send-channel-resolution.js";
-import { sendPollHandler } from "./send-poll.js";
+import { pollHandler } from "./send-poll.js";
+import { authorizeMessageActionSendAgent } from "./send-role-authorization.js";
 import type { GatewayRequestHandlers } from "./types.js";
 import { assertValidParams } from "./validation.js";
 
@@ -105,8 +109,6 @@ export const sendHandlers: GatewayRequestHandlers = {
     });
     const messageAuthority = createMessageActionRuntimeAuthority({
       client,
-      context,
-      respond,
       sessionMutationCommitGuard,
       request,
       authorization: trustedContext.messageActionAuthorization,
@@ -151,8 +153,7 @@ export const sendHandlers: GatewayRequestHandlers = {
           return undefined;
         }
         const { cfg: selectedCfg, channel } = resolved;
-        const cfg =
-          trustedContext.messageActionConfig ?? resolveMessageActionRuntimeConfig(selectedCfg);
+        const cfg = trustedContext.messageActionConfig ?? selectLiveRuntimeConfig(selectedCfg);
         const plugin = resolveOutboundChannelPlugin({ channel, cfg });
         const canonicalAction =
           ((request.action === "send" &&
@@ -194,21 +195,11 @@ export const sendHandlers: GatewayRequestHandlers = {
               if (sourceReplyOwner && !sourceReplyOwner.ok) {
                 return { ok: false, error: sourceReplyOwner.error, meta: { channel } };
               }
-              // Default-agent resolution may fail, so role-free sends must not enter this policy path.
-              if (request.action === "send" && cfg.gateway?.roles) {
-                const actionAgent =
-                  agentId ??
-                  sourceReplyOwner?.agentId ??
-                  resolveRequestedSessionAgentId(cfg, "main");
-                if (typeof actionAgent !== "string" && !actionAgent.ok) {
-                  return { ok: false, error: actionAgent.error, meta: { channel } };
-                }
-                const actionAgentId =
-                  typeof actionAgent === "string" ? actionAgent : actionAgent.agentId;
-                const agentAccessError = authorizeGatewaySessionCreation({
+              if (request.action === "send") {
+                const agentAccessError = authorizeMessageActionSendAgent({
                   cfg,
                   client,
-                  agentId: actionAgentId,
+                  agentId: agentId ?? sourceReplyOwner?.agentId,
                 });
                 if (agentAccessError) {
                   return { ok: false, error: agentAccessError, meta: { channel } };
@@ -289,7 +280,7 @@ export const sendHandlers: GatewayRequestHandlers = {
                 sourceReplyFinal: trustedContext.sourceReplyFinal,
                 runId: client?.internal?.agentRuntimeIdentity?.operationalRunInstance.runId,
               };
-              // Attachment preparation can outlive the admitted run.
+              // Attachment preparation may outlive the caller's turn capability.
               if (!authorize()) {
                 return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
               }
@@ -334,21 +325,17 @@ export const sendHandlers: GatewayRequestHandlers = {
                     Boolean(trustedContext.messageActionAuthorization?.scheduled)),
               };
               let payload: unknown;
-              if (canonicalAction || messageAuthority.assertScheduledWriteCurrent) {
+              const useMessageRunner = request.action === "send" || canonicalAction;
+              if (useMessageRunner || messageAuthority.assertScheduledWriteCurrent) {
                 const { runMessageAction } =
                   await import("../../infra/outbound/message-action-runner.js");
                 const result = await runMessageAction({
                   ...actionContext,
                   gatewayOwnedDelivery: true,
-                  // The delegating client records the confirmed send in its destination.
-                  callerRecordsDestinationHistory: true,
-                  ...(request.action === "send"
-                    ? {
-                        actionOrigin: trustedContext.runtimeAgentId
-                          ? ("message-tool" as const)
-                          : undefined,
-                      }
-                    : {}),
+                  actionOrigin:
+                    request.action === "send" && trustedContext.runtimeAgentId
+                      ? ("message-tool" as const)
+                      : undefined,
                   params: {
                     ...request.params,
                     channel,
@@ -361,20 +348,21 @@ export const sendHandlers: GatewayRequestHandlers = {
                 await messageAuthority.beforeDeliveryAttempt();
                 assertDirectAdapterHandoff?.();
                 const handled = await dispatchChannelMessageAction(actionContext);
-                if (handled) {
-                  payload = extractToolPayload(handled);
-                } else {
-                  const error = errorShape(
-                    ErrorCodes.INVALID_REQUEST,
-                    `Message action ${request.action} not supported for channel ${channel}.`,
-                  );
+                if (!handled) {
                   return createGatewayInflightResult({
                     context,
                     dedupeKey,
                     channel,
-                    result: { ok: false, error },
+                    result: {
+                      ok: false,
+                      error: errorShape(
+                        ErrorCodes.INVALID_REQUEST,
+                        `Message action ${request.action} not supported for channel ${channel}.`,
+                      ),
+                    },
                   });
                 }
+                payload = extractToolPayload(handled);
               }
               await scheduleDeliveredSourceReplyTranscriptMirror({
                 context,
@@ -435,16 +423,13 @@ export const sendHandlers: GatewayRequestHandlers = {
     const messageActionConfig = resolveAgentRuntimeMessageActionConfig(client);
     const messageAuthority = createMessageActionRuntimeAuthority({
       client,
-      context,
-      respond,
       sessionMutationCommitGuard,
       request: { action: "send", accountId: request.accountId, params: {} },
       authorization: messageActionAuthorization,
       assertClientUploadAllowed,
     });
-    const agentRuntimeAuthority = messageAuthority.agentRuntimeAuthority;
     const hasAgentRuntimeAuthority = client?.internal?.agentRuntimeIdentity !== undefined;
-    const commitAgentRuntimeAuthority = messageAuthority.assertDirectAdapterHandoff;
+    const assertDirectAdapterHandoff = messageAuthority.assertDirectAdapterHandoff;
     const onPlatformSendDispatch = messageAuthority.onPlatformSendDispatch;
     await withMessageOperationRoute({
       context,
@@ -493,7 +478,7 @@ export const sendHandlers: GatewayRequestHandlers = {
             };
           }
           const idLikeTarget = await withChannelReadAuthority(
-            messageActionAuthorization?.scheduled ? commitAgentRuntimeAuthority : undefined,
+            messageActionAuthorization?.scheduled ? assertDirectAdapterHandoff : undefined,
             () =>
               maybeResolvePluginMessagingTarget({
                 cfg,
@@ -591,7 +576,7 @@ export const sendHandlers: GatewayRequestHandlers = {
             const { canonicalKey, entry } = await loadGatewaySessionEntryReadOnlyInWorker({
               cfg,
               key: outboundSessionKey,
-              assertActive: commitAgentRuntimeAuthority,
+              assertActive: assertDirectAdapterHandoff,
               excludeInternalEffects: true,
             });
             const missingHarnessSessionError = resolveMissingAgentHarnessSessionError(
@@ -620,7 +605,7 @@ export const sendHandlers: GatewayRequestHandlers = {
               channel,
               accountId,
               route: derivedRoute,
-              workerGuard: { assertCurrent: commitAgentRuntimeAuthority },
+              workerGuard: { assertCurrent: assertDirectAdapterHandoff },
               creation: resolveSandboxedSessionCreation(client, cfg),
               sourceSessionKey: client?.internal?.agentRuntimeIdentity?.sessionKey,
             });
@@ -633,12 +618,11 @@ export const sendHandlers: GatewayRequestHandlers = {
             conversationType: derivedRoute?.chatType,
           });
           // Target, attachment, route, and session preparation may all yield.
-          // The durable provider handoff is the final authority commit point.
           if (!authorize()) {
             return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
           }
           await messageAuthority.beforeDeliveryAttempt();
-          commitAgentRuntimeAuthority?.();
+          assertDirectAdapterHandoff?.();
           const send = await sendDurableMessageBatchCore(
             {
               cfg,
@@ -663,10 +647,8 @@ export const sendHandlers: GatewayRequestHandlers = {
                   }
                 : {}),
               onDeliveryResult: commitOutboundSessionRoute,
-              // Runtime-bound sends cannot outlive their operational run. Keep
-              // recovery from replaying them after the live authority closes.
               onPlatformSendDispatch,
-              assertDirectAdapterHandoff: commitAgentRuntimeAuthority,
+              assertDirectAdapterHandoff,
               skipQueue: hasAgentRuntimeAuthority,
               transcriptRoute: derivedRoute ?? undefined,
             },
@@ -689,6 +671,32 @@ export const sendHandlers: GatewayRequestHandlers = {
               visibleReplySent: true,
             });
           }
+          if (
+            send.status === "suppressed" &&
+            send.reason === "cancelled_by_message_sending_hook" &&
+            !durableMessageBatchMayHaveReachedRecipient(send)
+          ) {
+            if (!authorize()) {
+              return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
+            }
+            // Older clients treat every successful send response as delivery.
+            return createGatewayInflightResult({
+              context,
+              dedupeKey,
+              channel,
+              result: {
+                ok: false,
+                error: errorShape(
+                  ErrorCodes.INVALID_REQUEST,
+                  "Message was suppressed by a message_sending hook.",
+                  {
+                    retryable: false,
+                    details: { deliveryStatus: "suppressed", suppressionReason: send.reason },
+                  },
+                ),
+              },
+            });
+          }
           const results = send.status === "sent" ? send.results : [];
 
           const result = results.at(-1);
@@ -703,13 +711,10 @@ export const sendHandlers: GatewayRequestHandlers = {
             channel,
           });
         } catch (err) {
-          return createGatewayInflightFailure(
-            { context, dedupeKey, channel, err },
-            () => !hasAgentRuntimeAuthority || agentRuntimeAuthority.hasActive(),
-          );
+          return createGatewayInflightFailure({ context, dedupeKey, channel, err }, authorize);
         }
       },
     });
   },
-  poll: sendPollHandler,
+  poll: pollHandler,
 };

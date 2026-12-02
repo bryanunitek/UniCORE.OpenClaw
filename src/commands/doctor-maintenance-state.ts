@@ -1,17 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveStateDir } from "../config/paths.js";
-import { resolveIdentityPathViaExistingAncestorSync } from "../infra/boundary-path.js";
 import { formatErrorMessage, toErrorObject } from "../infra/errors.js";
 import { getStateDatabaseSchemaLease } from "../infra/gateway-state-owner.js";
-import { isPathInside } from "../infra/path-guards.js";
 import { createSqliteReadOnlyWorkerScope } from "../infra/sqlite-readonly-worker.js";
 import type { AgentDatabaseMigrationTarget } from "../infra/state-migrations.media-persistence-targets.js";
 import { runWithDoctorMigrationBackup } from "../infra/update-doctor-migration-attribution.js";
-import {
-  createUpdateDoctorDatabaseWriteCapture,
-  DoctorMaintenanceRefusalError,
-} from "../infra/update-doctor-result.js";
+import { createUpdateDoctorDatabaseWriteCapture } from "../infra/update-doctor-result.js";
 import { hasCommandProcessCleanupError } from "../process/exec-result.js";
 import {
   createOpenClawDatabaseMaintenanceScope,
@@ -212,7 +207,7 @@ export async function createDoctorMaintenanceState(options: {
   };
   const assertOwnerCurrent = (databasePath?: string) => {
     runOwnerCheck(() => {
-      owner!.assertCurrent(options.assertCurrent);
+      owner!.assertCurrent(resources ? undefined : options.assertCurrent);
       if (databasePath !== undefined) {
         owner!.assertDatabaseAccess(databasePath);
       }
@@ -329,15 +324,24 @@ export async function createDoctorMaintenanceState(options: {
         return { changes: [], warnings: [] };
       }
       const { repairDoctorSqliteNoCow } = await import("./doctor-sqlite-nocow.js");
+      const { closeAgentDatabaseReaders } = await import("../state/openclaw-agent-db-readers.js");
       const stateDir = resolveStateDir(selectedEnv);
       const databasePath = resolveOpenClawStateSqlitePath(selectedEnv);
       assertOwnerCurrent();
       await closeResources(stateDir);
       try {
-        return await owner!.run(async () => {
+        // Worker pools (memory search) retain idle readers that fuser reports as Doctor's own PID.
+        // A reader that stays open is refused by the repair's holder check like any other.
+        const readerWarnings = await closeAgentDatabaseReaders(paths).then(
+          () => [],
+          (error: unknown) => [
+            `Retained agent database readers could not be closed before NOCOW repair: ${formatErrorMessage(error)}`,
+          ],
+        );
+        const result = await owner!.run(async () => {
           // Agent admission writes through shared state; retain that owner after drainage.
           await closeOpenClawStateDatabaseByPathAsync(databasePath);
-          await assertDoctorAgentLeaseAdmission(selectedEnv);
+          await assertDoctorAgentLeaseAdmission(selectedEnv, options.signal);
           return repairDoctorSqliteNoCow({
             paths,
             stateDir,
@@ -346,6 +350,7 @@ export async function createDoctorMaintenanceState(options: {
             assertCurrent: () => assertOwnerCurrent(databasePath),
           });
         });
+        return { ...result, warnings: [...readerWarnings, ...result.warnings] };
       } finally {
         // Restoration and update receipts use a fresh scope for the new file identity.
         await enterResources(owner!);
@@ -369,7 +374,7 @@ export async function createDoctorMaintenanceState(options: {
       try {
         result = await owner!.run(async () => {
           await closeOpenClawStateDatabaseByPathAsync(databasePath);
-          await assertDoctorAgentLeaseAdmission(selectedEnv);
+          await assertDoctorAgentLeaseAdmission(selectedEnv, options.signal);
           return enableDoctorSqliteReclamation({
             env: selectedEnv,
             agents,
@@ -398,60 +403,6 @@ export async function createDoctorMaintenanceState(options: {
         throw operationError;
       }
       return result!;
-    },
-    async cleanupRetainedRuntimes(inspectService: boolean) {
-      const { captureRetainedNativeWorkerSource } =
-        await import("../infra/worker-native-lifecycle.js");
-      const { retireIdleOpenClawStateReadWorkers } =
-        await import("../state/openclaw-state-read-worker.js");
-      const { prepareRetainedUpdateRuntimeCleanup } = await import("./doctor-retained-runtime.js");
-      assertOwnerCurrent();
-      const cleanup = await state.run(() =>
-        prepareRetainedUpdateRuntimeCleanup(selectedEnv, { inspectService }),
-      );
-      const nativeSource = captureRetainedNativeWorkerSource();
-      // This phase runs after the tracked Doctor callback has settled.
-      let readersRetired: boolean;
-      try {
-        await closeResources();
-        readersRetired = await retireIdleOpenClawStateReadWorkers(nativeSource);
-        await nativeSource.retireIdleBroker();
-      } catch (cause) {
-        throw new DoctorMaintenanceRefusalError(
-          `Doctor inspection resource cleanup failed: ${formatErrorMessage(cause)}. Resolve this cleanup failure before restarting the Gateway or rerunning openclaw doctor --fix.`,
-          { kind: "data-at-risk", reason: "active-mutation" },
-          { cause },
-        );
-      }
-      try {
-        await owner!.run(() =>
-          cleanup(true, {
-            assertCurrent() {
-              assertOwnerCurrent();
-              owner!.assertDatabaseAccess(resolveOpenClawStateSqlitePath(selectedEnv));
-            },
-            assertResourcesSettled(directory) {
-              // Worker threads share this PID and are invisible to the process census.
-              // Cached plugin preparation stays alive for this command, but only a
-              // worker loaded from this runtime can hold it.
-              const holdsRuntime = nativeSource
-                .activeWorkerPaths()
-                .some(
-                  (worker) =>
-                    worker === undefined ||
-                    isPathInside(directory, resolveIdentityPathViaExistingAncestorSync(worker)),
-                );
-              if (!readersRetired || holdsRuntime) {
-                throw new Error(
-                  `independent native work in this process (PID: ${process.pid}); let these holders finish, then rerun openclaw doctor --fix`,
-                );
-              }
-            },
-          }),
-        );
-      } finally {
-        await enterResources(owner!);
-      }
     },
     /** Returns a settled cleanup failure; throws only while Doctor must retain custody. */
     async release(): Promise<Error | undefined> {

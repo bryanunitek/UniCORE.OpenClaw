@@ -27,7 +27,6 @@ import {
 } from "./pending-final-delivery.js";
 import { claimNextQueuedFollowupRequestFrom, enqueueFollowupRun } from "./queue.js";
 import { admitFollowupRunLifecycle } from "./queue/lifecycle.js";
-import { isFollowupOperatorAuthorityCurrent } from "./queue/types.js";
 import type { PendingReplyDelivery } from "./reply-input-admission.js";
 import {
   isReplyOperationSuperseded,
@@ -75,7 +74,8 @@ export function continueStalledReplyTurn({
   ) {
     return false;
   }
-  if (!isFollowupOperatorAuthorityCurrent(followupRun)) {
+  // Refusing this continuation does not revoke or settle any queued source.
+  if (followupRun.operatorAuthority?.signal?.aborted) {
     return false;
   }
   const queuedRequest = !guidance && claimNextQueuedFollowupRequestFrom(queueKey, followupRun);
@@ -232,11 +232,7 @@ async function executePreparedReplyAgentRunWithCompletion(
   // Adoption transfers the accepted input into ordinary execution custody.
   await admitFollowupRunLifecycle(followupRun);
   const runWithGoalReturn = createGoalContinuationReturn(
-    sessionKey &&
-      storePath &&
-      activeSessionEntry &&
-      (activeSessionEntry.agentHarnessId === undefined ||
-        activeSessionEntry.agentHarnessId === "openclaw")
+    sessionKey && storePath && activeSessionEntry
       ? {
           base: followupRun,
           initialGoalId:

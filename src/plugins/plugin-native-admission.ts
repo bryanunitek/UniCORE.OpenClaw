@@ -31,7 +31,6 @@ import {
   linkPluginNativeReference,
 } from "./plugin-native-reference.js";
 import { retainPluginNativeRoot } from "./plugin-native-root-lease.js";
-import type { PluginNativeCaptureRoot } from "./plugin-native-root.types.js";
 import { resolvePluginModulePackageRoot } from "./plugin-package-metadata-capture.js";
 import { getPluginSourceAdmissionPublisher } from "./plugin-source-admission-context.js";
 import type {
@@ -39,6 +38,7 @@ import type {
   PluginNativeNamespaceFact,
 } from "./plugin-source-admission.types.js";
 import {
+  type createPluginNativeCaptureRoot,
   isPluginSourceCaptureRetained,
   retainPluginNativeCapturePath,
 } from "./plugin-source-capture-directory.js";
@@ -50,7 +50,7 @@ import {
   pluginSourceStatIdentity,
 } from "./plugin-source-file.js";
 
-type NativeSnapshot = PluginNativeCaptureRoot;
+type NativeSnapshot = ReturnType<typeof createPluginNativeCaptureRoot>;
 type NativeReceipt = { signature: string; sourceDigest: string };
 export type PluginNativeRecovery = {
   receipt: NativeReceipt;
@@ -450,7 +450,18 @@ export function createPluginNativeAdmission(
       }
       const link = path.join(namespace.capturedRoot, "node_modules", "openclaw");
       const present = fs.lstatSync(link, { throwIfNoEntry: false });
-      if (present && fs.realpathSync(link) !== hostRoot) {
+      let linkedHost: string | undefined;
+      if (present) {
+        try {
+          linkedHost = fs.realpathSync(link);
+        } catch (error) {
+          // An in-place package swap can remove the old versioned host path.
+          if (!present.isSymbolicLink() || !hasErrnoCode(error, "ENOENT")) {
+            throw error;
+          }
+        }
+      }
+      if (present && linkedHost !== hostRoot) {
         const replacement = createNamespace(
           namespace.sourceDirectory,
           namespace.sourceDirectory,
@@ -503,9 +514,7 @@ export function createPluginNativeAdmission(
           if (!hasErrnoCode(error, "EEXIST")) {
             throw error;
           }
-          if (fs.realpathSync(link) !== hostRoot) {
-            return linkHost(hostRoot);
-          }
+          return linkHost(hostRoot);
         }
       }
     }

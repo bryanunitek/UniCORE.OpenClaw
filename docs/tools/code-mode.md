@@ -9,7 +9,7 @@ read_when:
   - You are looking for the Code Mode page that matches your task
 ---
 
-Code mode is an experimental OpenClaw agent-runtime feature. When
+Code Mode is an OpenClaw agent-runtime feature. When
 enabled, the model no longer sees every enabled tool schema. Instead, it sees
 `exec`, `wait`, and any direct-only tool whose structured result cannot cross
 the JSON-only guest bridge. The model writes a small JavaScript
@@ -21,8 +21,9 @@ plain JavaScript without type annotations.
 When `tools.codeMode` is absent, OpenClaw uses the `"auto"` tier and engages
 Code Mode only for models marked as preferred Code Mode performers. An authored
 object without `enabled` remains off, as do `false` and `{ enabled: false }`.
-Agent and model overrides take precedence. Use **Settings → Agents & Tools →
-Labs → Code Mode** to choose the global setting.
+Agent and model overrides take precedence. Use **Settings → Agents →
+Agent defaults → Tools → Code Mode** to choose Auto or Off globally. This
+does not force Code Mode on for models outside the evaluated Auto tier.
 </Note>
 
 This page documents OpenClaw Code Mode, not Codex Code Mode. The two features
@@ -63,6 +64,12 @@ job. Open the page that matches your task.
 | [Code Mode quickstart](/tools/code-mode/quickstart)       | You want to turn Code Mode on, override one model, and recover from tool errors.   |
 | [Code Mode executors](/tools/code-mode/executors)         | You want to choose Node or QuickJS and understand their security boundaries.       |
 | [Code Mode configuration](/tools/code-mode/configuration) | You need the configuration fields, the preferred-model list, and activation order. |
+
+The optional [usage-ranked tool index](/concepts/experimental-features#usage-ranked-tool-index)
+can prioritize frequently and recently used tools within the same index budget.
+It is off by default, keeps core coding tools pinned, reserves room for newcomers,
+and freezes its ranking for the prompt series. It does not change callable tools
+or apply to Codex-native Code Mode.
 
 ## What it does
 

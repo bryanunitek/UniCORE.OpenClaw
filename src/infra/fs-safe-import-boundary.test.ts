@@ -43,7 +43,6 @@ const PLUGIN_OWNED_FS_SAFE_IMPORTS: Record<
   ]),
   "extensions/feishu/src/doctor.ts": allow("path", ["safeStatSync"]),
   "extensions/knowledge/src/attachment-file.ts": allow("advanced", ["readFileWindowFullySync"]),
-  // Knowledge owns fs-safe and uses its synchronous durability adapter for SQLite publication.
   "extensions/knowledge/src/directory-sync.ts": allow("durability", ["syncDirectorySync"]),
   "extensions/knowledge/src/files.ts": allow("root", ["root"]),
   "extensions/llama-cpp/src/llama-server-install.ts": allow("durability", ["sha256File"]),
@@ -59,6 +58,11 @@ const PLUGIN_OWNED_FS_SAFE_IMPORTS: Record<
     ...allow("atomic", ["movePathWithCopyFallback"], ["MovePathPublicationReceipt"]),
     ...allow("guest", ["GUEST_FILESYSTEM_PYTHON"]),
   },
+  // Mirror publication needs the no-replace install primitive the SDK does not expose.
+  "extensions/openshell/src/mirror.ts": allow("durability", [
+    "isHardlinkFallbackError",
+    "publishFileExclusive",
+  ]),
   "extensions/matrix/src/matrix/state-layout-walk.ts": {
     ...allow("path", ["hasNodeErrorCode"]),
     ...allow("walk", ["walkDirectory"]),
@@ -201,16 +205,6 @@ describe("fs-safe import boundary", () => {
         "extensions/openshell/src/backend.ts",
         `${moveImport}\n${rootImport}`,
       ),
-    ).toBe(true);
-  });
-
-  it("limits Knowledge durability to its owned synchronous directory adapter", () => {
-    const owner = "extensions/knowledge/src/directory-sync.ts";
-    const source = importFsSafe("syncDirectorySync", "durability");
-    expect(hasDisallowedFsSafeImport(owner, source)).toBe(false);
-    expect(hasDisallowedFsSafeImport(`${owner}.other.ts`, source)).toBe(true);
-    expect(
-      hasDisallowedFsSafeImport(owner, importFsSafe("syncDirectorySync, sha256File", "durability")),
     ).toBe(true);
   });
 

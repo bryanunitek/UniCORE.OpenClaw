@@ -204,7 +204,6 @@ describe("web push Gateway reconciliation", () => {
         <NotificationsSection {...webProps} webPush={capability.snapshot} />
       ));
       expect(container.textContent).toContain("Unavailable");
-      expect(container.textContent).toContain("Not requested");
       expect(container.textContent).not.toContain("Enable notifications");
       expect(container.textContent).not.toContain("Test all browsers");
     } finally {
@@ -511,8 +510,8 @@ describe("web push Gateway reconciliation", () => {
     });
     const firstSave = createDeferred();
     const firstSaveStarted = createDeferred();
-    const first = notificationPreferences(true);
-    const second = notificationPreferences(false);
+    const first = { ...notificationPreferences(true), agentIds: ["unlisted", "research"] };
+    const second = { ...notificationPreferences(false), agentIds: ["unlisted", "main"] };
     let stored = first;
     let saveCount = 0;
     const request = vi.fn(async (method: string, params?: unknown) => {
@@ -1017,7 +1016,7 @@ describe("web push Gateway reconciliation", () => {
         expect(request).not.toHaveBeenCalledWith("push.web.subscribe", expect.anything());
         expect(subscribe).not.toHaveBeenCalled();
         expect(unsubscribe).not.toHaveBeenCalled();
-        expect(container.textContent).toContain("Not subscribed");
+        expect(container.textContent).toContain("Unavailable");
         expect(button("Test all browsers")).toBeUndefined();
         const resetButton = button("Unsubscribe");
         expect(resetButton).toBeDefined();

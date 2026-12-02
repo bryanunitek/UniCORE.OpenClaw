@@ -220,8 +220,12 @@ function createAllowAlsoAllowConflictValidator(message: string) {
   };
 }
 
+const ExecModeSchema = z.enum(["deny", "allowlist", "ask", "auto", "full"]);
+
 const ToolPolicyWithProfileSchema = ToolPolicyBaseSchema.extend({
   profile: ToolProfileSchema,
+  /** Exec ceiling for turns on this provider/model; it can tighten, never loosen. */
+  exec: z.strictObject({ mode: ExecModeSchema.optional() }).optional(),
 }).superRefine(
   createAllowAlsoAllowConflictValidator(
     "tools.byProvider policy cannot set both allow and alsoAllow in the same scope (merge alsoAllow into allow, or remove allow and use profile + alsoAllow)",
@@ -261,7 +265,7 @@ const ToolExecBaseShape = {
   /** Exec host routing (default: auto). */
   host: z.enum(["auto", "sandbox", "gateway", "node"]).optional(),
   /** Normalized exec policy mode. Prefer this over raw security/ask knobs. */
-  mode: z.enum(["deny", "allowlist", "ask", "auto", "full"]).optional(),
+  mode: ExecModeSchema.optional(),
   /** Legacy exec security mode retained when no canonical mode can preserve policy. */
   security: z.enum(["deny", "allowlist", "full"]).optional(),
   /** Legacy exec ask mode retained when no canonical mode can preserve policy. */
@@ -362,7 +366,7 @@ const ToolFsSchema = z
 
 const ToolLoopDetectionSchema = z
   .strictObject({
-    /** Enable tool-loop protection (default: false). */
+    /** Enable the tool repeat guard (default: true). */
     enabled: z.boolean().optional(),
   })
   .optional();
@@ -628,7 +632,7 @@ const GatewayToolPolicySchema = z.strictObject({
     .optional(),
 });
 
-export const ToolsSchema = z
+const ToolsObjectSchema = z
   .strictObject({
     ...CommonToolPolicyFields,
     gatewayPolicy: GatewayToolPolicySchema.optional(),
@@ -704,5 +708,8 @@ export const ToolsSchema = z
     createAllowAlsoAllowConflictValidator(
       "tools cannot set both allow and alsoAllow in the same scope (merge alsoAllow into allow, or remove allow and use profile + alsoAllow)",
     ),
-  )
-  .optional();
+  );
+
+// Keep the root config declaration pointing at this schema instead of inlining its entire shape.
+export type OptionalToolsSchema = z.ZodOptional<typeof ToolsObjectSchema>;
+export const ToolsSchema: OptionalToolsSchema = ToolsObjectSchema.optional();

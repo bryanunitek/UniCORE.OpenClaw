@@ -78,8 +78,10 @@ so repeated stops across process lifetimes are logged at info without the hint.
 Restart-intent settlement has a one-second bound, including queued signals and
 closed stores. If it stalls, SIGTERM proceeds with ordinary graceful shutdown:
 record running sessions for resume, abort work, and run bounded cleanup. A locally
-authorized SIGUSR2 can continue without the stored intent; an unauthorized signal
-still requires authorization. A timed-out stored restart intent may be lost.
+authorized SIGUSR2 can continue without the stored intent. An external SIGUSR2
+that times out follows the normal `commands.restart` policy: it schedules a
+restart if enabled and is ignored if disabled. A timed-out stored restart intent
+may be lost.
 
 A SIGTERM that arrives after an in-process restart released Gateway state stops
 the Gateway and logs at info, since no restart intent can be read then. Deep local status shows
@@ -92,7 +94,8 @@ state ownership and installed its own signal handling, stops it like any other C
 command: the current startup step finishes or is cancelled and releases what it
 holds, the Gateway does not take state ownership, and the process exits with status
 `143` (`130` for SIGINT). No state lock is left behind, so a replacement in another
-container starts without `openclaw gateway recover-lock`. SIGKILL still leaves locks.
+container can start normally. SIGKILL leaves locks; a replacement container
+[waits for heartbeat expiry](/gateway/gateway-lock#container-restarts-and-replacements).
 
 After a downgrade, the Gateway refuses databases whose schema is newer than the
 running build supports. The startup error and `openclaw gateway status --deep`
@@ -116,8 +119,9 @@ start a fresh Gateway.
 `--force` begins restart immediately and closes new admissions. It skips active-work
 deferral, then follows the same marker, abort, persistence, and bounded-cleanup
 path. Plain `restart` normally uses the service-manager restart path. The next
-Gateway sends one ordinary resume input to each marked root session. A crash or
-`SIGKILL` writes no markers and resumes nothing automatically.
+Gateway sends one ordinary resume input to each marked root session. After a crash
+or `SIGKILL`, eligible roots with a persisted unfinished run receive that same
+input. A session with both records still receives only one continuation.
 
 During an upgrade, restart records its reason and drain options in the existing
 Gateway state without starting a schema migration while the old Gateway is still
@@ -289,6 +293,15 @@ Stops and restarts record running sessions before aborting their work. Shutdown
 logs name cleanup steps that fail or exceed their bounded grace. The Gateway
 does not wait for active agent work to finish. Diagnostics do not change cleanup
 budgets or the service manager's stop deadline.
+
+The `plugin-registry` and `plugin-metadata` shutdown spans include nested process
+and database cleanup. Compare their child spans before attributing a long close
+to a plugin. A broken service-child stdin shutdown write does not fail cleanup
+when the process owner still verifies its closing receipt and descendant
+extinction. Missing receipts or unverifiable descendants remain cleanup failures.
+Completed cleanup attempts retain their failures for the originating run and scope.
+A later shutdown warns about these historical failures instead of treating them as
+active resources; failures while draining current runs still fail that shutdown.
 
 A client disconnect leaves interactive setup available for reconnect. A Gateway
 stop or restart closes setup prompts before cleanup. Settings writes already

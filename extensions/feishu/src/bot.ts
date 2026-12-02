@@ -41,13 +41,7 @@ import {
   createFeishuBroadcastIngressSettlement,
   resolveBroadcastAgents,
 } from "./bot-broadcast.js";
-import {
-  normalizeFeishuCommandProbeBody,
-  parseFeishuMessageEvent,
-  resolveFeishuGroupSession,
-  resolveFeishuMediaList,
-} from "./bot-content.js";
-import { shouldIncludeFetchedGroupContextMessage } from "./bot-context-visibility.js";
+import { resolveFeishuGroupSession, resolveFeishuMediaList } from "./bot-content.js";
 import { resolveGroupName } from "./bot-group-name.js";
 import { resolveFeishuBotName } from "./bot-name.js";
 import { resolveFeishuSenderName, type FeishuPermissionError } from "./bot-sender-name.js";
@@ -64,6 +58,7 @@ import { maybeCreateDynamicAgent } from "./dynamic-agent.js";
 import type { FeishuMessageEvent } from "./event-types.js";
 import type { FeishuIngressLifecycle } from "./feishu-ingress.js";
 import { isFeishuBroadcastMention, normalizeMentions } from "./mention.js";
+import { normalizeFeishuCommandProbeBody, parseFeishuMessageEvent } from "./message-content.js";
 import {
   hasExplicitFeishuGroupConfig,
   normalizeFeishuAllowEntry,
@@ -72,6 +67,7 @@ import {
   resolveFeishuGroupConversationIngressAccess,
   resolveFeishuGroupSenderActivationIngressAccess,
   resolveFeishuReplyPolicy,
+  shouldIncludeFetchedGroupContextMessage,
 } from "./policy.js";
 import { resolveFeishuReasoningPreviewEnabled } from "./reasoning-preview.js";
 import { shouldSendNoVisibleReplyFallback } from "./reply-delivery-result.js";
@@ -80,8 +76,7 @@ import { getFeishuRuntime } from "./runtime.js";
 import { getMessageFeishu, listFeishuThreadMessages, sendMessageFeishu } from "./send.js";
 import { getFeishuSyntheticDirectPreDispatchTarget } from "./synthetic-event-target.js";
 import { isFeishuGroupChatType, type FeishuMessageContext } from "./types.js";
-export { parseFeishuMessageEvent } from "./bot-content.js";
-export type { FeishuBotAddedEvent, FeishuMessageEvent } from "./event-types.js";
+export type { FeishuMessageEvent } from "./event-types.js";
 
 // App-scoped cooldown prevents repeated permission notifications.
 const permissionErrorNotifiedAt = new Map<string, number>();
@@ -1122,7 +1117,7 @@ export async function handleFeishuMessage(params: {
             readAllowFromStore: pairing.readAllowFromStore,
             senderOpenId: ctx.senderOpenId,
             senderUserId,
-            conversationId: ctx.senderOpenId,
+            conversationId: ctx.chatId,
             mayPair: false,
             contextBinding,
           });
@@ -1465,9 +1460,7 @@ export async function handleFeishuMessage(params: {
             // Observer agent: no-op dispatcher (session entry + inference, no Feishu reply).
             // Only the active agent should execute commands, including explicit turn metadata.
             agentCtx.CommandAuthorized = false;
-            if (agentCtx.CommandTurn?.kind !== "normal") {
-              delete agentCtx.CommandTurn;
-            }
+            delete agentCtx.CommandTurn;
             delete agentCtx.CommandSource;
           }
           const turnResult = await runAgentTurn(agentCtx, () => ({

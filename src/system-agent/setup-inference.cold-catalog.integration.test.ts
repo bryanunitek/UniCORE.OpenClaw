@@ -25,15 +25,7 @@ it.each([
   { name: "cancelled account listing", pinned: true, listing: "cancelled", succeeds: false },
 ] as const)("checks setup against a cold catalog: $name", async ({ pinned, listing, succeeds }) => {
   await withOpenClawTestState(
-    {
-      label: "setup-cold-catalog",
-      env: {
-        OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1",
-        // Keep synthetic loopback traffic local without changing external proxy routing.
-        NO_PROXY: [process.env.NO_PROXY, "127.0.0.1", "localhost", "::1"].filter(Boolean).join(","),
-        no_proxy: [process.env.no_proxy, "127.0.0.1", "localhost", "::1"].filter(Boolean).join(","),
-      },
-    },
+    { label: "setup-cold-catalog", env: { OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" } },
     async (state) => {
       const requests: string[] = [];
       const credentials: Array<string | undefined> = [];

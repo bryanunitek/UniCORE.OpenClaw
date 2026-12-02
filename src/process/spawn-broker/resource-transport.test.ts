@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { MessageChannel } from "node:worker_threads";
@@ -8,16 +7,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { withEnv } from "../../test-utils/env.js";
+import { observeMainThreadFs } from "../../test-utils/main-thread-fs-spies.test-support.js";
 import { createSpawnBrokerHost } from "./host.js";
 import * as resourceAuthority from "./resource-authority.js";
 import { attachBrokerNativeResource } from "./resource-client.js";
 import type { BrokerResourceResponse } from "./resource-protocol.js";
 
 const temp = useAutoCleanupTempDirTracker(afterEach);
-afterEach(() => {
-  vi.restoreAllMocks();
-  syncBuiltinESMExports();
-});
 
 function resourceFixture() {
   const host = createSpawnBrokerHost({ nativeResources: true });
@@ -160,7 +156,7 @@ it.skipIf(process.platform === "win32").each([
   ["import", 'throw new Error("synthetic resource import failure");'],
   [
     "factory",
-    'export default function createNativeWorkerResource() { throw new Error("synthetic resource factory failure"); }',
+    'export function createNativeWorkerResource() { throw new Error("synthetic resource factory failure"); }',
   ],
 ])(
   "closes failed resource %s initialization without losing its original error",
@@ -185,7 +181,7 @@ it.skipIf(process.platform === "win32")(
     const ownerRequests: unknown[] = [];
     const { client, lease } = await fixture.attach(
       `
-      export default function createNativeWorkerResource(target, _input, owner) {
+      export function createNativeWorkerResource(target, _input, owner) {
         let permit;
         const permitted = new Promise(resolve => { permit = resolve; });
         owner.on("message", () => permit());
@@ -220,7 +216,7 @@ it.skipIf(process.platform === "win32")(
   async () => {
     await using fixture = resourceFixture();
     const { client, lease } = await fixture.attach(`
-      export default function createNativeWorkerResource() {
+      export function createNativeWorkerResource() {
         let attempts = 0;
         return { async close() {
           if (++attempts > 1) return;
@@ -254,12 +250,7 @@ it.skipIf(process.platform === "win32")(
   async () => {
     const preload = path.join(temp.make("broker-private-mode-"), "umask.mjs");
     fs.writeFileSync(preload, "process.umask(0o400);");
-    const observed = [
-      vi.spyOn(fs, "mkdtempSync"),
-      vi.spyOn(fs, "chmodSync"),
-      vi.spyOn(fs, "rmSync"),
-    ];
-    syncBuiltinESMExports();
+    using observed = observeMainThreadFs();
     {
       await using fixture = withEnv(
         {
@@ -268,7 +259,7 @@ it.skipIf(process.platform === "win32")(
         resourceFixture,
       );
       const { client, lease } = await fixture.attach(`
-        export default function createNativeWorkerResource() { return { close() {} }; }
+        export function createNativeWorkerResource() { return { close() {} }; }
       `);
       const directory = path.dirname(lease.attachment.endpoint);
       expect((await fs.promises.stat(directory)).mode & 0o777).toBe(0o700);
@@ -278,11 +269,17 @@ it.skipIf(process.platform === "win32")(
       await fixture.host.close();
       await expect(fs.promises.stat(directory)).rejects.toHaveProperty("code", "ENOENT");
     }
-    for (const spy of observed) {
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    }
-    syncBuiltinESMExports();
+    expect(
+      observed
+        .stacks()
+        .filter(
+          ({ api, opensForWrite }) =>
+            opensForWrite ||
+            /^(?:mkdtemp|mkdir|rmdir|rm|rename|unlink|symlink|link|writeFile|appendFile|copyFile|cp|chmod|fchmod|lchmod|chown|fchown|lchown|truncate|ftruncate|utimes|futimes|lutimes)Sync$/u.test(
+              api,
+            ),
+        ),
+    ).toEqual([]);
   },
 );
 
@@ -310,7 +307,7 @@ it.skipIf(process.platform === "win32")(
     {
       await using fixture = resourceFixture();
       const { client, lease } = await fixture.attach(`
-        export default function createNativeWorkerResource() { return { close() {} }; }
+        export function createNativeWorkerResource() { return { close() {} }; }
       `);
       expect((await owned.contents()).entries).toEqual(["existing-owner", "resource.sock"]);
       await client.close();

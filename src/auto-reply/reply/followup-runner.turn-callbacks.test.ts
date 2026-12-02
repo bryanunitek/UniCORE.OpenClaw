@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDeferred, withinTest } from "../../../test/helpers/promise.js";
 import { makeAssistantMessageFixture } from "../../agents/test-helpers/assistant-message-fixtures.js";
-import type { AssistantHistoryMessage } from "../../llm/types.js";
 import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
 import type { AgentTurnParams } from "./agent-runner-execution.types.js";
 import type { resolveFollowupDeliveryDecision } from "./followup-delivery.js";
@@ -72,21 +71,25 @@ const state = getFollowupTurnTestState();
 const key = "followup-turn-callback-ownership";
 
 function createObservers() {
-  const observers = {
-    onDeliberateSilentTerminalReply: vi.fn(),
-    onPreparedAgentRunStart: vi.fn<Observers["onPreparedAgentRunStart"]>(),
-    onAgentRunTerminalOutcome: vi.fn<Observers["onAgentRunTerminalOutcome"]>(),
-    onModelSelected: vi.fn<Observers["onModelSelected"]>(),
-    prepareAssistantTranscriptMessage<T extends AssistantHistoryMessage>(
-      this: void,
-      message: T,
-    ): T {
-      return message;
-    },
-    resolveReplyDelivery: vi.fn<Observers["resolveReplyDelivery"]>(async () => "delivered"),
+  const prepareAssistantTranscriptMessageSpy = vi.fn();
+  const prepareAssistantTranscriptMessage: Observers["prepareAssistantTranscriptMessage"] = (
+    message,
+    sourceText,
+  ) => {
+    prepareAssistantTranscriptMessageSpy(message, sourceText);
+    return message;
   };
-  vi.spyOn(observers, "prepareAssistantTranscriptMessage");
-  return observers;
+  return {
+    prepareAssistantTranscriptMessageSpy,
+    callbacks: {
+      onDeliberateSilentTerminalReply: vi.fn(),
+      onPreparedAgentRunStart: vi.fn<Observers["onPreparedAgentRunStart"]>(),
+      onAgentRunTerminalOutcome: vi.fn<Observers["onAgentRunTerminalOutcome"]>(),
+      onModelSelected: vi.fn<Observers["onModelSelected"]>(),
+      prepareAssistantTranscriptMessage,
+      resolveReplyDelivery: vi.fn<Observers["resolveReplyDelivery"]>(async () => "delivered"),
+    },
+  };
 }
 
 beforeEach(() => {
@@ -166,7 +169,7 @@ it.for(["before drain", "enqueue during drain", "deferred restart"] as const)(
         typingMode: "never",
         defaultModel: "gpt-test",
         opts: {
-          ...opts,
+          ...opts.callbacks,
           userTurnTranscriptRecorder: originalRecorder,
           internalEventExecution: decoyEvent,
           sourceReplyDeliveryMode: "message_tool_only",
@@ -179,7 +182,7 @@ it.for(["before drain", "enqueue during drain", "deferred restart"] as const)(
     const enqueue = (item: "B" | "C", index: number) => {
       const run = createQueueTestRun({ prompt: item, messageId: item });
       run.run.sessionKey = key;
-      run.runObservers = observers[index];
+      run.runObservers = observers[index]?.callbacks;
       if (index === 0) {
         run.run.internalEventExecution = ownedEvent;
         run.run.sourceReplyDeliveryMode = "automatic";
@@ -211,16 +214,13 @@ it.for(["before drain", "enqueue during drain", "deferred restart"] as const)(
       expect(getExistingFollowupQueue(key)).toBeUndefined();
       expect(executed).toEqual(["B", "C"]);
       for (const [index, item] of ["B", "C"].entries()) {
-        const own = observers[index]!;
+        const own = observers[index]!.callbacks;
         expect(own.onDeliberateSilentTerminalReply).toHaveBeenCalledOnce();
-        expect(own.prepareAssistantTranscriptMessage).toHaveBeenCalledExactlyOnceWith(
-          message,
-          item,
-        );
         expectCalls(
           [own.onPreparedAgentRunStart, [[{ runId: `execution-${item}`, transcriptStart: null }]]],
           [own.onModelSelected, [[{ provider: "test", model: item, thinkLevel: undefined }]]],
           [own.onAgentRunTerminalOutcome, [["completed"]]],
+          [observers[index]!.prepareAssistantTranscriptMessageSpy, [[message, item]]],
           [own.resolveReplyDelivery, [[1], [2]]],
         );
       }
@@ -229,9 +229,8 @@ it.for(["before drain", "enqueue during drain", "deferred restart"] as const)(
       expect(ownedEvent.onTerminal).toHaveBeenCalledExactlyOnceWith("execution-B", "completed");
       expectCallCounts(0, decoyEvent.onStarted, decoyEvent.onTerminal);
       for (const decoy of decoys) {
-        for (const callback of Object.values(decoy)) {
-          expect(callback).not.toHaveBeenCalled();
-        }
+        const { prepareAssistantTranscriptMessage: _prepare, ...spies } = decoy.callbacks;
+        expectCallCounts(0, decoy.prepareAssistantTranscriptMessageSpy, ...Object.values(spies));
       }
     } finally {
       releaseFirst.resolve();

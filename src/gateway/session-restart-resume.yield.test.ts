@@ -10,15 +10,18 @@ import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-ent
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { createContext } from "./server-plugin-in-process-dispatch.test-support.js";
 import { persistGatewaySessionLifecycleEvent } from "./session-lifecycle-state.js";
-import { hasInterruptedCommittedRequesterSettleInput } from "./session-restart-resume-custody.js";
 import {
   persistRunningSessionsForRestart,
   resumeMarkedSessions,
 } from "./session-restart-resume.js";
+
 it.for([
   "message",
+  "retired-message",
   "nested-message",
+  "nested-retired-message",
   "nested-lost",
+  "lost",
   "stale-requester",
   "current-completed",
   "retired-completed",
@@ -76,7 +79,14 @@ it.for([
     const childSessionKey = "agent:main:dashboard:parked-child";
     const childSessionId = "parked-child";
     const childRevision = "parked-child-revision";
-    const recovery = ["retired-completed", "stopped", "interrupted"].includes(source);
+    const recovery = [
+      "retired-completed",
+      "retired-message",
+      "nested-retired-message",
+      "stopped",
+      "lost",
+      "interrupted",
+    ].includes(source);
     const completed = source === "current-completed" || source === "retired-completed";
     const child = createSubagentRunRecord({
       runId: childRunId,
@@ -92,8 +102,13 @@ it.for([
       outcome: completed ? { status: "ok" } : undefined,
       endedReason:
         source === "stopped" ? "subagent-killed" : completed ? "subagent-complete" : undefined,
-      pauseReason: completed || recovery ? undefined : "sessions_yield",
-      waitForMessage: source === "message" || source === "stale-requester" ? true : undefined,
+      pauseReason:
+        completed || source === "stopped" || source === "interrupted"
+          ? undefined
+          : "sessions_yield",
+      waitForMessage: ["message", "retired-message", "stale-requester"].includes(source)
+        ? true
+        : undefined,
       requesterSettleWake: {
         status: "pending",
         attemptCount: 0,
@@ -103,11 +118,11 @@ it.for([
       },
     });
     subagentRuns.set(childRunId, child);
-    if (source === "retired-completed") {
+    if (source === "retired-completed" || source === "retired-message") {
       subagentRuns.retireCompletionAuthority(child);
     }
     const grandchildRunId = "parked-grandchild-run";
-    if (source === "nested-message") {
+    if (source === "nested-message" || source === "nested-retired-message") {
       subagentRuns.set(
         grandchildRunId,
         createSubagentRunRecord({
@@ -131,6 +146,9 @@ it.for([
           },
         }),
       );
+      if (source === "nested-retired-message") {
+        subagentRuns.retireCompletionAuthority(subagentRuns.get(grandchildRunId)!);
+      }
     }
     const resume = vi.spyOn(sessionEvents, "enqueueSessionEventForHost").mockReturnValue({
       accepted: Promise.resolve({ ok: true }),
@@ -140,70 +158,53 @@ it.for([
     });
     try {
       await persistRunningSessionsForRestart({ cfg });
-      expect(loadExactSessionEntry(target)?.entry.resumeAfterRestart).toEqual({
-        queuedInputIds: [],
-      });
+      expect(loadExactSessionEntry(target)?.entry.resumeAfterRestart).toEqual({});
+      if (source === "lost") {
+        subagentRuns.delete(childRunId);
+      }
       for (let boot = 0; boot < 2; boot++) {
+        const warn = vi.fn();
         await resumeMarkedSessions({
           context: createContext([], () => cfg),
           signal: new AbortController().signal,
-          log: { warn() {} },
+          log: { warn },
         });
+        const parked = warn.mock.calls.filter(([message]) => message.includes("(yield-waiting)"));
+        expect(parked).toEqual(
+          [
+            "message",
+            "nested-message",
+            "nested-lost",
+            "stale-requester",
+            "current-completed",
+          ].includes(source)
+            ? [[expect.stringContaining(target.sessionKey)]]
+            : [],
+        );
         const restored = (await readSessionEntryReadOnlyInWorker(target))!;
         expect(restored.resumeAfterRestart).toBeUndefined();
         expect(restored.activeWriterRunId).toBe(runId);
-        if (source === "message" || source === "nested-message" || source === "current-completed") {
-          expect(restored.lifecycleRunId).toBe(runId);
-          expect(restored.status).toBeUndefined();
-          expect(restored.endedAt).toBe(120);
-        } else if (recovery) {
+        if (recovery) {
           expect(restored.lifecycleRunId).toBeUndefined();
           expect(restored.status).toBe("killed");
         } else {
-          expect(restored.lifecycleRunId).toBeUndefined();
-          expect(restored.status).toBe("failed");
-          expect(restored.lastRunError).toMatch(/wait|child|restart/i);
+          expect(restored.lifecycleRunId).toBe(runId);
+          expect(restored.status).toBeUndefined();
+          expect(restored.endedAt).toBe(120);
         }
+        expect(restored.lastRunError).toBeUndefined();
       }
       expect(resume).toHaveBeenCalledTimes(recovery ? 1 : 0);
+      if (recovery) {
+        expect(resume.mock.calls[0]?.[1]).toMatchObject({
+          sessionKey: target.sessionKey,
+          source: "restart",
+        });
+      }
     } finally {
       resume.mockRestore();
       subagentRuns.delete(childRunId);
       subagentRuns.delete(grandchildRunId);
     }
   }),
-);
-
-it.for(["committed", "yielded", "foreign", "missing"] as const)(
-  "recognizes committed interrupted settle input without replay (%s)",
-  (kind) =>
-    withOpenClawTestState({ scenario: "minimal" }, async () => {
-      const target = {
-        agentId: "main",
-        sessionKey: "agent:main:dashboard:committed-settle",
-        sessionId: "committed-settle",
-      };
-      const runId = "announce:requester-settle:main:committed-settle:child";
-      replaceSessionEntrySync(target, { sessionId: target.sessionId, updatedAt: 100 });
-      if (kind !== "missing") {
-        await appendTranscriptMessage(target, {
-          message: {
-            role: "user",
-            content: "Saved child result",
-            timestamp: 90,
-            idempotencyKey: `${runId}:user`,
-            provenance: {
-              kind: "inter_session",
-              sourceTool: kind === "foreign" ? "sessions_send" : "subagent_settle",
-            },
-          },
-        });
-      }
-      expect(
-        await hasInterruptedCommittedRequesterSettleInput(target, {
-          lifecycleRunId: runId,
-          ...(kind === "yielded" ? { endedAt: 120 } : { status: "interrupted" as const }),
-        }),
-      ).toBe(kind === "committed");
-    }),
 );

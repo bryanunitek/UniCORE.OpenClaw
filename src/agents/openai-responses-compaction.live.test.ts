@@ -29,7 +29,7 @@ live(
     const model = makeProviderModel(
       "openai-responses",
       "openai",
-      process.env.OPENCLAW_LIVE_RESPONSES_MODEL || "gpt-5.6",
+      process.env.OPENCLAW_LIVE_RESPONSES_MODEL || "gpt-5.6-luna",
       { baseUrl: "https://api.openai.com/v1", maxTokens: 512 },
     );
     const client = new OpenAI({ apiKey, maxRetries: 0 });

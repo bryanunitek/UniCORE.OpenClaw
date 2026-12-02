@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
 import { verifyOriginalReceiptQualification } from "../../scripts/full-release-receipt-recovery.mjs";
 import { authenticatePreparedNpmArtifact } from "../../scripts/plugin-npm-prepared-release.mjs";
-import { recoveryConsumptionFixture } from "./receipt-recovery.test-support.js";
+import { recoveryConsumptionFixture } from "./release-evidence-consumption.test-support.js";
 
 it.each([false, true])(
   "consumes original Q plugin bytes through authenticated recovery (independent Q=%s)",
@@ -31,11 +31,7 @@ it.each([false, true])(
         .update(f.client.getWorkflowSource(q, ".github/workflows/plugin-npm-release.yml"))
         .digest("hex"),
     );
-    const revalidateAuthority = result.revalidateAuthority;
-    if (!revalidateAuthority) {
-      throw new Error("Expected live qualification authority callback");
-    }
     f.recoveryAuthority.permission = "read";
-    expect(() => revalidateAuthority()).toThrow("qualification authority");
+    expect(() => result.revalidateAuthority()).toThrow("qualification authority");
   },
 );

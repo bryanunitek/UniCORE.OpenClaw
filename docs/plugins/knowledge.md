@@ -115,6 +115,7 @@ optional.
 | `maintenance.enabled`       | boolean  | `true`            | Run the scheduled maintenance pass.                                                                                                          |
 | `maintenance.schedule`      | string   | `"30 3 * * *"`    | Five-field cron expression for the pass.                                                                                                     |
 | `maintenance.timezone`      | string   | Gateway host zone | IANA time zone for the schedule.                                                                                                             |
+| `recallGate`                | object   | absent            | Optional decision-model recall gate. Off when absent. See [Recall gate](/plugins/knowledge/memory-provider#recall-gate).                     |
 
 `operatorRead` and `writesEnabled` are plugin-wide gates. Changes to
 `plugins.entries.knowledge.config.stores` do not reload the plugin; Knowledge
@@ -174,10 +175,6 @@ entries after a Windows power failure. Keep a complete backup of the store.
 
 ## Writes and authority
 
-Warm storage workers check live authority in each operation’s own calling context,
-so a retired earlier turn does not prevent a current turn from using Knowledge.
-Revocation during an operation still prevents unauthorized publication.
-
 - Agents publish through journaled operations with revision/hash preconditions
   and exact-retry semantics. A `published` receipt means files were written.
 - Claims and relationships require retained, hash-verified evidence. Pages may
@@ -211,12 +208,6 @@ caller's authorized store and partition.
 | Automatic recall      | `knowledge_recall`                                                                                                                                                               |
 | History and recovery  | `knowledge_history`, `knowledge_revision`, `knowledge_mutation`, `knowledge_resume`                                                                                              |
 
-The memory prompt shows the object call shapes for available recall and remember
-tools: `knowledge_lookup({ query })`, `knowledge_grep({ query })`, and
-`knowledge_remember({ requestId, attribution, excerpt, items })`. Each remembered
-item needs `kind` and `text`; `subject` and `about` are optional. Agent saves use a
-fresh lowercase UUID for `requestId`. Read-only prompts omit save guidance.
-
 See [Tools](/plugins/knowledge/tools) for inputs, limits, and pagination.
 
 ## Bundled skills
@@ -228,7 +219,7 @@ an autonomous ingestion engine.
 | ------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `knowledge-automation`          | Create and verify scheduled ingestion through the host scheduler with a retained authorized worker. |
 | `knowledge-capture`             | Save decisions, preferences, facts, and short notes with attribution and readback.                  |
-| `knowledge-claim-consolidation` | Review and consolidate claims: unlinked, on one page, or about one subject; supersede snapshots.    |
+| `knowledge-claim-consolidation` | Consolidate claims (unlinked, on one page, or about one subject) and review pages for currency.     |
 | `knowledge-correct`             | Correct or withdraw exact records and inspect affected knowledge.                                   |
 | `knowledge-entities`            | Resolve and enrich people, companies, projects, and concepts with sourced profiles.                 |
 | `knowledge-ingest`              | Ingest documents, articles, and conversations; learn lessons from sets of sources (`/learn`).       |
@@ -267,12 +258,35 @@ It never calls a model or creates pages. It runs only while `writesEnabled` is
 
 See [Maintenance](/plugins/knowledge/maintenance).
 
+## Lean resource policy
+
+With the Gateway's `lean` resource profile, Knowledge starts its registry,
+storage and maintenance initialization on first use rather than service startup.
+Use includes a tool call, a provider/readiness request, or a prompt hook that
+needs store facts; it is not limited to explicit human tool calls. Provisioning
+and access rules are unchanged.
+
+Watched storage stays resident so external edits keep notifying viewers across
+idle periods. Unwatched storage retires after 60 seconds with its whole operation
+lane settled, not between chunks of an upload. The registry retires after 60
+seconds with no pending RPCs. Later demand waits for retirement to finish and
+reopens the worker; the first call is slower than a warm call.
+
+Stop/restart joins maintenance initialization, active passes and schedule
+persistence. On the next first use, maintenance loads its saved schedule and
+catches up a missed pass. After activation, maintenance may visit every ready
+configured store, including stores not otherwise used during that lifetime.
+An unused lean service therefore does not run maintenance until first use.
+`standard` retains eager maintenance initialization and resident worker lifetimes.
+Knowledge does not share the core worker host.
+
 ## Scribes
 
 The **Scribes** tab starts conversations that keep a store up to date on their
 own: consolidating unlinked claims after maintenance, learning from conversations
-once or daily, and importing Memory once. Each follows a bundled skill; ongoing
-scribes schedule themselves as OpenClaw automations.
+once or daily, and importing Memory once. Each follows a bundled skill; the
+Scribes tab sets up ongoing scribes as OpenClaw automations, which needs a
+Gateway administrator.
 
 See [Scribes](/plugins/knowledge/scribes).
 

@@ -6,15 +6,6 @@ import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
 type SessionEntryRow = Selectable<DB["session_nodes"]>;
 
-export type SessionDeletionSurvivors = Map<
-  string,
-  | Pick<
-      SessionEntryRow,
-      "current_session_id" | "entry_json" | "session_key" | "entry_valid" | "updated_at"
-    >
-  | undefined
->;
-
 export type SqliteSessionOwnerRow = {
   owner_actor_type?: string | null;
   owner_actor_id?: string | null;
@@ -38,7 +29,7 @@ export type ResolvedSessionEntryRow = {
       board_present?: SqlBool;
       member_ids_json?: string;
       participant_identities_json?: string;
-      row_transcript_window_id?: string | null;
+      row_transcript_present?: SqlBool;
       row_transcript_json?: string | null;
       row_transcript_updated_at?: number | null;
       row_transcript_source_updated_at?: number | null;

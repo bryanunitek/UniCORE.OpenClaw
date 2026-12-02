@@ -17,6 +17,7 @@ export function createCodexValidationSchemas() {
     normalizeJsonSchemaForTypeBox({ ...schema, $id: new URL(name, schemaBaseUrl).href });
 
   const codexErrorInfoSchema = sharedDefinitionsSchema.definitions.CodexErrorInfo;
+  const agentMessageDisplaySchema = sharedDefinitionsSchema.definitions.AgentMessageDisplay;
   // Preserve known variant constraints when the upstream open enum accepts future errors.
   const knownErrorVariantConstraints = codexErrorInfoSchema.anyOf.flatMap((variant) =>
     "required" in variant
@@ -31,13 +32,12 @@ export function createCodexValidationSchemas() {
         $id: sharedDefinitionsId,
         definitions: {
           ...sharedDefinitionsSchema.definitions,
-          // Custom, remote, and desktop runtimes still support pre-0.170 display
-          // payloads. Keep this wire compatibility until the native minimum moves
-          // past those versions; the generated mirror stays exact to the pin.
           AgentMessageDisplay: {
-            anyOf: [
-              sharedDefinitionsSchema.definitions.AgentMessageDisplay,
+            ...agentMessageDisplaySchema,
+            oneOf: [
+              ...agentMessageDisplaySchema.oneOf,
               {
+                // Supported older app-servers (e.g. 0.169.0) send an action, not a mode.
                 type: "object",
                 required: ["action"],
                 properties: {
@@ -45,6 +45,8 @@ export function createCodexValidationSchemas() {
                   blockType: { type: ["string", "null"] },
                   checkTrustedContacts: { type: ["boolean", "null"] },
                   cyberTrustedAccess: { type: ["boolean", "null"] },
+                  mode: false,
+                  version: false,
                 },
               },
             ],

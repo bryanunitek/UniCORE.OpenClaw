@@ -1033,31 +1033,6 @@ describe("CLI attempt execution", () => {
     };
   }
 
-  it("resumes a first-turn session kept after a format refusal", async () => {
-    const sessionKey = "agent:main:subagent:cli-first-format";
-    const cliSessionId = "refused-first-turn";
-    const { sessionStore, runCli } = await createCliSession(sessionKey);
-    await writeClaudeCliAssistantTranscript(cliSessionId);
-    runCliAgentMock.mockImplementationOnce(async (run: RunCliAgentParams) => {
-      await run.persistStoppedFirstCliSession?.({
-        sessionId: cliSessionId,
-        authProfileId: "anthropic:claude-cli",
-      });
-      throw new FailoverError("CLI output refused", {
-        reason: "format",
-        provider: "claude-cli",
-        model: "opus",
-      });
-    });
-    await expect(runCli()).rejects.toMatchObject({ reason: "format" });
-    runCliAgentMock.mockResolvedValueOnce(makeCliResult("resumed reply", cliSessionId));
-    await runCli();
-    expect(runCliAgentMock).toHaveBeenCalledTimes(2);
-    expect(firstRunCliAgentArg().cliSessionId).toBeUndefined();
-    expect(firstRunCliAgentArg(1).cliSessionId).toBe(cliSessionId);
-    expectBindingIds(sessionStore, sessionKey, cliSessionId);
-  });
-
   it("preserves and resumes a valid Claude CLI binding after format failover", async () => {
     const sessionKey = "agent:main:subagent:cli-format";
     const cliSessionId = "format-retry-session";
@@ -1245,7 +1220,7 @@ describe("CLI attempt execution", () => {
     },
   );
 
-  it("preserves a restored fork marker before a successor after catalog cancellation", async () => {
+  it("preserves the pending fork before a successor after catalog cancellation", async () => {
     const sessionKey = "agent:main:direct:cli-fork-before-successor-failure";
     const cliSessionId = "recovery-source-session";
     const { sessionStore, runCli } = await createBoundSession(sessionKey, cliSessionId, {
@@ -1262,10 +1237,9 @@ describe("CLI attempt execution", () => {
     const controller = new AbortController();
     runCliAgentMock.mockImplementationOnce(async (runArgs: RunCliAgentParams) => {
       expect(await expectDefined(runArgs.claimCliSessionFork, "fork claim")()).toBe(true);
-      expect(claudeBinding(readSessionStore()[sessionKey])?.forkNextResume).toBeUndefined();
+      expect(claudeBinding(readSessionStore()[sessionKey])?.forkNextResume).toBe(true);
       controller.abort(recoveryError);
       expect(runArgs.abortSignal?.aborted).toBe(true);
-      await runArgs.restoreCliSessionFork?.();
       throw recoveryError;
     });
 

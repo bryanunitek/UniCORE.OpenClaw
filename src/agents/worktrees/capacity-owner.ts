@@ -11,6 +11,7 @@ import { WorktreePendingContentionError } from "./errors.js";
 import { evictManagedWorktree } from "./eviction.js";
 import { indexWorktreeEvictionDependencies } from "./gc-dependencies.js";
 import { WorktreeGcProgress } from "./gc-progress.js";
+import type { ManagedWorktreeGcParams } from "./gc-removal.js";
 import type {
   GitWorktreeOperations,
   WorktreeEvictionCandidate,
@@ -22,10 +23,14 @@ import {
   readWorktreeCleanupState,
 } from "./registry-read.js";
 import { worktreeGcRevision } from "./registry-read.kernel.js";
+import { worktreeCleanupProtection } from "./registry-retirement.js";
 import { worktreeRunLeaseScope } from "./run-lease-owner.js";
-import type { CreateManagedWorktreeParams, ManagedWorktreeRecord } from "./types.js";
+import type { ManagedWorktreeRecord } from "./types.js";
 
-type WorktreeCapacityGuard = Pick<CreateManagedWorktreeParams, "signal" | "commitGuard">;
+type WorktreeCapacityGuard = Pick<
+  ManagedWorktreeGcParams,
+  "signal" | "commitGuard" | "retryDeferred"
+>;
 type RepositoryInventory =
   GitWorktreeOperations["worktree.eviction-repositories"]["output"][number];
 const DEFAULT_WORKTREE_MAX_COUNT = 4096;
@@ -37,13 +42,13 @@ export function createWorktreeCapacityOwner({
   env,
   getConfig = getRuntimeConfig,
 }: {
-  env: NodeJS.ProcessEnv;
+  env?: NodeJS.ProcessEnv;
   getConfig?: () => OpenClawConfig;
 }) {
   const configuredMaxCount = () => getConfig().worktreeMaxCount ?? DEFAULT_WORKTREE_MAX_COUNT;
   // The creation/restore owner retains source custody through native settlement.
   async function admit(guard: WorktreeAllocationGuard): Promise<void> {
-    const occupied = await readWorktreeSlotCount(env);
+    const occupied = await readWorktreeSlotCount(env ?? process.env);
     guard.commitGuard();
     const maxCount = configuredMaxCount();
     if (occupied < maxCount) {
@@ -72,7 +77,9 @@ export function createWorktreeCapacityOwner({
   async function makeRoom(guard: WorktreeCapacityGuard): Promise<void> {
     const maxCount = configuredMaxCount();
     // A pending creator can publish during planning; retain its wait/retry target.
-    const pending = (await readPendingWorktrees(env)).find(({ state }) => state === "pending");
+    const pending = (await readPendingWorktrees(env ?? process.env)).find(
+      ({ state }) => state === "pending",
+    );
     const progress = new WorktreeGcProgress();
     const ranked = new Map<string, WorktreeEvictionCandidate>();
     const repositories = new Map<string, RepositoryInventory>();
@@ -84,7 +91,9 @@ export function createWorktreeCapacityOwner({
       if (pending) {
         throw new WorktreePendingContentionError(pending.record.id);
       }
-      const { records: remainingRecords, leases } = await readWorktreeCleanupState(env);
+      const { records: remainingRecords, leases } = await readWorktreeCleanupState(
+        env ?? process.env,
+      );
       const live = new Set(leases.liveScopes);
       const owners = remainingRecords
         .filter(
@@ -111,7 +120,7 @@ export function createWorktreeCapacityOwner({
     const started = performance.now();
     let attempted = 0;
     let yielded = false;
-    const { leases } = await readWorktreeCleanupState(env);
+    const { leases } = await readWorktreeCleanupState(env ?? process.env);
     const live = new Set(leases.liveScopes);
     const cached =
       <T>(
@@ -127,10 +136,10 @@ export function createWorktreeCapacityOwner({
         }
         return records.map((record) => cache.get(record.id + worktreeGcRevision(record))!);
       };
-    const records = await readRegistryWorktrees(env, { liveOnly: true });
+    const records = await readRegistryWorktrees(env ?? process.env, { liveOnly: true });
     const refresh = async () => {
-      const liveIds = new Set(await readLiveRegistryWorktreeIds(env));
-      return { liveIds, exceeded: (await readWorktreeSlotCount(env)) > maxCount };
+      const liveIds = new Set(await readLiveRegistryWorktreeIds(env ?? process.env));
+      return { liveIds, exceeded: (await readWorktreeSlotCount(env ?? process.env)) > maxCount };
     };
     let state = await refresh();
     if (!state.exceeded) {
@@ -140,6 +149,7 @@ export function createWorktreeCapacityOwner({
     const idle: ManagedWorktreeRecord[] = [];
     const leased = new Set<string>();
     for (const record of records) {
+      const protection = worktreeCleanupProtection(record, Date.now(), guard.retryDeferred);
       if (live.has(worktreeRunLeaseScope(record.id))) {
         leased.add(record.id);
         if (progress.start(record.id)) {
@@ -147,6 +157,8 @@ export function createWorktreeCapacityOwner({
           progress.protect("limits", record.id, "live-refused", `${owner} has an active run lease`);
           log.info(`Worktree eviction live-refused: ${record.id}; owner ${owner}`);
         }
+      } else if (protection) {
+        progress.protect("limits", record.id, protection);
       } else {
         idle.push(record);
       }
@@ -206,12 +218,13 @@ export function createWorktreeCapacityOwner({
           progress.result.eligibleCount += 1;
           attempted += 1;
           const disposition = await withWorktreeMutationLease(
-            { ...guard, env, id: record.id },
+            { ...guard, env: env ?? process.env, id: record.id },
             (checkout) =>
               evictManagedWorktree({
-                env,
+                env: env ?? process.env,
                 record,
                 reason: reasons.get(record.id) ?? "idle-age",
+                retryDeferred: guard.retryDeferred,
                 guard: checkout,
                 getConfig,
               }),
@@ -320,7 +333,7 @@ export function createWorktreeCapacityOwner({
     const { records, progress, guard, checkpoint } = params;
     const result = progress.result;
     const maxCount = configuredMaxCount();
-    if ((await readWorktreeSlotCount(env)) <= maxCount) {
+    if ((await readWorktreeSlotCount(env ?? process.env)) <= maxCount) {
       result.limitsSatisfied = true;
       return;
     }

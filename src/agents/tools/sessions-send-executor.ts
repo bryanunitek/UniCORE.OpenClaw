@@ -60,6 +60,7 @@ import {
   createConfiguredAgentMainSession,
   isConfiguredAgentMainSessionKey,
   notifySessionsSendSession,
+  recordSessionsSendForRequester,
   resolveConfiguredAgentMainSessionKey,
 } from "./sessions-send-tool.delivery.js";
 import {
@@ -438,6 +439,7 @@ export async function executeSessionsSend(
           runId,
         );
       }
+      // Cron script payloads use :trigger and share the run requester's no-detached-reply contract.
       const isIsolatedCronRequester =
         isCronRunSessionKey(requesterSessionKey) ||
         /^cron:[^:]+:trigger$/.test(parseAgentSessionKey(requesterSessionKey)?.rest ?? "");
@@ -490,7 +492,7 @@ export async function executeSessionsSend(
         communication = await prepareSessionsSendCommunication({
           config: cfg,
           allowApproval: opts?.retainedReplay ? false : undefined,
-          expectedTask: opts?.expectedTargetRun,
+          expectTask: opts?.expectTargetTask,
           source,
           target: targetEndpoint(),
           message,
@@ -563,6 +565,21 @@ export async function executeSessionsSend(
           nativeChild: targetIsSubagent && !targetAcpMeta,
           inputProvenance,
         });
+        // Unsupervised sessions (no completion owner) keep ordinary recipient turns.
+        if (requesterSessionEntry?.completionOwnerSessionKey === targetSession.canonicalKey) {
+          return await recordSessionsSendForRequester({
+            cfg,
+            admissionConfig: communication.admissionConfig,
+            callGateway: communication.callGateway,
+            runId,
+            sendParams,
+            sessionKey: resolvedKey,
+            sessionStoreTarget: targetSession,
+            preparedTargetSessionId: targetSessionEntry?.sessionId,
+            assertSendCurrent: communication.assertCurrent,
+            displayKey,
+          });
+        }
         if (
           mode === "resume" ||
           (mode === undefined &&
@@ -585,13 +602,11 @@ export async function executeSessionsSend(
             sessionKey: resolvedKey,
             displayKey,
             runId,
-            expectedSessionId,
-            expectedTask: opts?.expectedTargetTask,
             sendParams,
             callGateway: communication.callGateway,
           });
           if (attempt.selfHeld && retainedSend && targetSessionEntry) {
-            return retainedSend(attempt.selfHeld, "resume", attempt.targetTask);
+            return retainedSend(attempt.selfHeld, "resume");
           }
           return attempt.result;
         }
@@ -603,7 +618,6 @@ export async function executeSessionsSend(
           captureReplyAdmission: communication.captureReplyAdmission,
           runId,
           mode,
-          callDurableGateway: communication.callDurableGateway,
           sendParams,
           sourceOrigin: sameSession ? requesterOrigin : undefined,
           sessionKey: resolvedKey,
@@ -644,10 +658,9 @@ export async function executeSessionsSend(
           ownedTask: communication.ownedTask,
           isIsolatedCronRequester,
           targetIsSubagent,
+          targetAcpMode: targetAcpMeta?.mode,
           requesterSessionKey: requesterSession.canonicalKey,
-          targetSession: targetSessionEntry
-            ? { ...targetSessionEntry, acp: targetAcpMeta }
-            : undefined,
+          targetSession: targetSessionEntry,
           context: {
             callGateway: gatewayCall,
             targetSessionKey: resolvedKey,

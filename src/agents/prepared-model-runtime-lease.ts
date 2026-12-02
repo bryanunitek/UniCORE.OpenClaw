@@ -30,6 +30,7 @@ import {
   publishModelRuntimeSnapshot,
   rebindInputToCommittedConfiguredOwner,
   resolveConfiguredOwner,
+  resolveInventoryInput,
   type PreparedModelRuntimeInput,
   type PreparedModelRuntimeLease,
   type PreparedModelRuntimeOwner,
@@ -42,7 +43,7 @@ import {
   preparedPluginGenerationReusesBase,
   preparedPluginGenerationSupportsSelections,
 } from "./prepared-model-runtime.plugin-generation.js";
-import { retainPreparedPluginGeneration } from "./prepared-model-runtime.plugin-lifetime.js";
+import { createPreparedModelRuntimeLease } from "./prepared-model-runtime.plugin-lifetime.js";
 import {
   retirePreparedModelRuntimeOwnerIfUnused,
   type PreparedModelRuntimeOwnerRetention,
@@ -63,6 +64,7 @@ type PreparedModelRuntimeLeaseContext = {
   getPendingReplacement(
     input?: PreparedModelRuntimeInput,
   ): PreparedModelRuntimeReplacement | undefined;
+  ensureReady(params: { agentId: string; abortSignal?: AbortSignal }): Promise<void>;
 };
 
 function createPreparedModelRuntimeAdmissionClaim(context: PreparedModelRuntimeLeaseContext) {
@@ -132,8 +134,7 @@ export async function acquirePreparedModelRuntimeLeaseFromOwners(
   const assertLifetime = context.captureLifetime();
   const generation = options.pluginGeneration ?? getPreparedModelRuntimePluginGeneration();
   const borrowed = generation && getPreparedModelRuntimeBorrowedSnapshot(generation);
-  // Capture before auth/plugin preparation can yield. A nested exact-config lease carries its
-  // parent's policy reader; unrelated/read-only projections retain their own scoped binding.
+  // Capture before preparation yields; only exact-config nested admissions inherit policy.
   const input = {
     ...rawInput,
     readPolicyConfig:
@@ -214,11 +215,10 @@ async function acquirePreparedModelRuntimeLeaseAttempt(
     if (preparedModelRuntimeBorrowMatchesInput(borrowed, generation, input)) {
       // Admitted work must finish before replacement can drain its retained generation.
       assertAdmission();
-      return {
-        snapshot: withPreparedModelRuntimePolicyConfig(borrowed, input.readPolicyConfig),
-        pluginGeneration: generation,
-        [Symbol.asyncDispose]: retainPreparedPluginGeneration(generation),
-      };
+      return createPreparedModelRuntimeLease(
+        withPreparedModelRuntimePolicyConfig(borrowed, input.readPolicyConfig),
+        generation,
+      );
     }
   }
   if (!getPreparedSharedAuthStoreOwnership(rawInput.env ?? process.env)) {
@@ -255,6 +255,17 @@ async function acquirePreparedModelRuntimeLeaseAttempt(
   });
   if (provenance === "run" && context.getGatewayLifecycleActive()) {
     const configured = resolveConfiguredOwner(context.owners, input);
+    const recoveryAgentId = configured?.input.agentId;
+    if (configured?.catalogRecovery && configured.needsRefresh && recoveryAgentId) {
+      // A failed refresh leaves its owner for demand recovery. Run admission is demand too:
+      // OpenAI-compatible and worker turns never pass through reply dispatch first.
+      await runOutsidePreparedModelRuntimePluginGenerationScope(() =>
+        runOutsidePluginRuntimeGenerationScope(() =>
+          context.ensureReady({ agentId: recoveryAgentId, abortSignal: options.abortSignal }),
+        ),
+      );
+      assertAdmission();
+    }
     if (configured?.pending) {
       assertPreparedModelRuntimeAdmissionCanWait(configured);
       await racePromiseWithAbortSignal(configured.pending, options.abortSignal);
@@ -354,10 +365,7 @@ async function acquirePreparedModelRuntimeLeaseAttempt(
       );
     }
 
-    // Gateway inventory belongs to the configured agent; the session cwd only controls execution.
-    const inventoryInput = context.getGatewayLifecycleActive()
-      ? { ...input, workspaceDir: configuredOwner?.input.workspaceDir }
-      : input;
+    const inventoryInput = resolveInventoryInput(input, configuredOwner);
     if (
       provenance === "run" &&
       context.getGatewayLifecycleActive() &&
@@ -455,47 +463,32 @@ async function acquirePreparedModelRuntimeLeaseAttempt(
         ? configuredOwner
         : owner;
     snapshot = capturePreparedModelRuntimeCatalog(snapshot, catalogOwner.snapshot);
-    // Shared model cache identity does not confer admitted policy authority.
     snapshot = withPreparedModelRuntimePolicyConfig(snapshot, input.readPolicyConfig);
     const pluginGeneration = owner.pluginGeneration!;
     if (options.pluginGeneration) {
       bindPreparedPluginGenerationConfiguredBase(pluginGeneration, options.pluginGeneration);
     }
     if (owner.provenance !== provenance) {
-      return {
-        snapshot,
-        pluginGeneration,
-        [Symbol.asyncDispose]: retainPreparedPluginGeneration(pluginGeneration),
-      };
+      return createPreparedModelRuntimeLease(snapshot, pluginGeneration);
     }
     if (provenance === "run" && options.retainIdleRunOwner) {
       context.retainedDirectRunOwners.retain(key, owner, context.owners);
     } else if (provenance === "run" && context.getGatewayLifecycleActive()) {
       context.retainedGatewayRunOwners.retain(key, owner, context.owners);
     }
-    const releaseGeneration = retainPreparedPluginGeneration(pluginGeneration);
+    const lease = createPreparedModelRuntimeLease(snapshot, pluginGeneration, () => {
+      owner.leaseCount = Math.max(0, (owner.leaseCount ?? 1) - 1);
+      retirePreparedModelRuntimeOwnerIfUnused(
+        context.owners,
+        key,
+        owner,
+        context.retainedDirectRunOwners.has(key, owner) ||
+          context.retainedGatewayRunOwners.has(key, owner),
+      );
+    });
     owner.leaseCount = (owner.leaseCount ?? 0) + 1;
     admission.release();
-    let released = false;
-    return {
-      snapshot,
-      pluginGeneration,
-      [Symbol.asyncDispose]: async () => {
-        if (released) {
-          return;
-        }
-        released = true;
-        owner.leaseCount = Math.max(0, (owner.leaseCount ?? 1) - 1);
-        retirePreparedModelRuntimeOwnerIfUnused(
-          context.owners,
-          key,
-          owner,
-          context.retainedDirectRunOwners.has(key, owner) ||
-            context.retainedGatewayRunOwners.has(key, owner),
-        );
-        await releaseGeneration();
-      },
-    };
+    return lease;
   } finally {
     admission.release();
   }

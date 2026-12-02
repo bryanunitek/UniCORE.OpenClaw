@@ -2,7 +2,8 @@ import type fs from "node:fs";
 import path from "node:path";
 import { replaceFileAtomic, replaceFileAtomicSync } from "@openclaw/fs-safe/atomic";
 import JSON5 from "json5";
-import { readExistingStateRootMode } from "../infra/private-dir-mode.js";
+import { stateRootDirectoryMode } from "../infra/private-dir-mode.js";
+import { resolveFutureConfigActionBlock } from "./future-version-guard.js";
 import {
   enqueueConfigAuditRecord,
   captureConfigAuditAppender,
@@ -39,11 +40,16 @@ import type {
   ConfigRecoveryCandidatePreparation,
   PrepareConfigRecoveryCandidate,
 } from "./io.types.js";
-import { chmodConfigBestEffort, chmodConfigBestEffortSync } from "./io.write-safety.js";
+import {
+  captureConfigRootWriteTarget,
+  chmodConfigBestEffort,
+  chmodConfigBestEffortSync,
+  resolveConfigWriteDirectory,
+} from "./io.write-safety.js";
 import { formatConfigIssueSummary } from "./issue-format.js";
 import { warnIfJSON5CommentsWillBeStripped } from "./json5-comments.js";
 import { ConfigMutationConflictError } from "./mutation-conflict.js";
-import { resolveIsConfigReadOnly, resolveStateDir } from "./paths.js";
+import { resolveIsConfigReadOnly } from "./paths.js";
 import {
   collectPollutedSecretPlaceholders,
   isPluginLocalInvalidConfigSnapshot,
@@ -79,18 +85,23 @@ function createRecoveryCommitEffect(params: {
   raw: string;
   beforeCommit?: () => void;
 }): ConfigRecoveryEffect<void> {
+  const { path: publicationPath, pathProof } = captureConfigRootWriteTarget(
+    params.configPath,
+    params.deps.fs,
+  );
   const options = {
-    filePath: params.configPath,
+    filePath: publicationPath,
     content: params.raw,
+    allowDrvfsRenameRecovery: true,
     dirMode:
-      readExistingStateRootMode(
-        path.dirname(params.configPath),
-        resolveStateDir(params.deps.env, params.deps.homedir),
-        params.deps.fs,
+      stateRootDirectoryMode(
+        path.dirname(publicationPath),
+        resolveConfigWriteDirectory(params.configPath, publicationPath, params.deps).path,
       ) ?? 0o700,
     mode: 0o600,
     tempPrefix: path.basename(params.configPath),
     fileSystem: params.deps.fs,
+    assertBeforeMutation: pathProof.assertCurrent,
   };
   return {
     sync: () => {
@@ -190,6 +201,7 @@ export function maybeRecoverSuspiciousConfigReadSync(
 type ConfigRecoveryOperation<T> = Generator<ConfigRecoveryEffect<unknown>, T, unknown>;
 type SuspiciousConfigRecoveryPlan = {
   candidate: ConfigReadRecoveryResult;
+  assertBackupUnchanged: () => void;
   apply: (
     beforeCommit?: () => void,
   ) => ConfigRecoveryOperation<{ restored: boolean; error: unknown }>;
@@ -198,6 +210,7 @@ type SuspiciousConfigRecoveryPlan = {
 /** Prepare the existing recovery without observing or writing the selected config. */
 export async function prepareSuspiciousConfigRead(params: ConfigReadRecoveryParams): Promise<{
   candidate: ConfigReadRecoveryResult;
+  assertBackupUnchanged: () => void;
   apply: (beforeCommit?: () => void) => Promise<void>;
 } | null> {
   const health = captureConfigHealthStateStore(
@@ -214,6 +227,7 @@ export async function prepareSuspiciousConfigRead(params: ConfigReadRecoveryPara
   return (
     plan && {
       candidate: plan.candidate,
+      assertBackupUnchanged: plan.assertBackupUnchanged,
       apply: async (beforeCommit) => {
         const result = await runConfigRecoveryAsync(plan.apply(beforeCommit), health, appendAudit);
         if (!result.restored) {
@@ -357,6 +371,19 @@ function* planSuspiciousConfigRead(
     ) {
       continue;
     }
+    // Preserve a configured rollback's restored config. If its gateway mode was
+    // lost, keep the candidate so startup can refuse an incompatible recovery.
+    if (
+      current.gatewayMode &&
+      prepared.candidate.config &&
+      resolveFutureConfigActionBlock({
+        action: "recover config",
+        config: prepared.candidate.config,
+        env: deps.env,
+      })
+    ) {
+      continue;
+    }
     selected = { path: candidatePath, original, prepared: prepared.candidate };
     break;
   }
@@ -387,8 +414,14 @@ function* planSuspiciousConfigRead(
     ],
     requireIdentity,
   );
+  const assertBackupUnchanged = createConfigRecoverySourceGuard(
+    deps,
+    [[backupPath, backupRaw, backupStat]],
+    requireIdentity,
+  );
   return {
     candidate: preparedCandidate,
+    assertBackupUnchanged,
     *apply(beforeCommit) {
       const snapshotParams = {
         deps,

@@ -271,6 +271,7 @@ export async function startTelegramTestApiProxy({
     let logged;
     let method;
     let failurePhase = "request";
+    let resetAfterForward = false;
     const recordDoneAt = () => {
       if (logged) {
         logged.doneAt ??= Date.now();
@@ -337,7 +338,7 @@ export async function startTelegramTestApiProxy({
             (Buffer.isBuffer(body) && body.includes(rejection.bodyIncludes)));
         if (matches && rejection.skip > 0) {
           rejection.skip -= 1;
-        } else if (matches) {
+        } else if (matches && rejection.reset) {
           failurePhase = "lease";
           assertLeaseHealthy();
           rejection.times -= 1;
@@ -365,6 +366,26 @@ export async function startTelegramTestApiProxy({
             request.socket.destroy();
             return;
           }
+          resetAfterForward = rejection.reset === "after-forward";
+          if (!resetAfterForward) {
+            // Models a request lost on the way: Telegram never sees it.
+            rejectionEvents.push({
+              method,
+              ordinal,
+              rejectedAt: Date.now(),
+              upstreamForwarded: false,
+              reset: true,
+            });
+            await readBody();
+            if (logged) logged.status = "reset";
+            request.socket.resetAndDestroy();
+            return;
+          }
+        } else if (matches) {
+          failurePhase = "lease";
+          assertLeaseHealthy();
+          rejection.times -= 1;
+          if (rejection.times <= 0) requestRejection = undefined;
           const flood = rejection.retryAfter !== undefined;
           const errorCode = flood ? 429 : 400;
           rejectionEvents.push({
@@ -395,7 +416,8 @@ export async function startTelegramTestApiProxy({
                 : {
                     ok: false,
                     error_code: 400,
-                    description: "Bad Request: synthetic Telegram E2E rejection",
+                    description:
+                      rejection.description ?? "Bad Request: synthetic Telegram E2E rejection",
                   },
             ),
           );
@@ -410,6 +432,21 @@ export async function startTelegramTestApiProxy({
         signal: upstreamController.signal,
       });
       if (logged) logged.status = result.status;
+      if (resetAfterForward) {
+        // Models the 08:38 incident: Telegram accepted the send, then the
+        // connection reset before its response reached the Gateway (read ECONNRESET).
+        await result.arrayBuffer();
+        rejectionEvents.push({
+          method,
+          ordinal,
+          rejectedAt: Date.now(),
+          upstreamForwarded: true,
+          upstreamStatus: result.status,
+          reset: true,
+        });
+        request.socket.resetAndDestroy();
+        return;
+      }
       failurePhase = "lease";
       assertLeaseHealthy();
       failurePhase = "response-stream";
@@ -514,10 +551,18 @@ export async function startTelegramTestApiProxy({
         stopSignal: stopController.signal,
         assertLeaseHealthy,
       }),
-    rejectNextRequest({ method, skip = 0, bodyIncludes, times = 1, retryAfter, reset }) {
+    rejectNextRequest({
+      method,
+      skip = 0,
+      bodyIncludes,
+      times = 1,
+      retryAfter,
+      reset,
+      description,
+    }) {
       assertLeaseHealthy();
       if (requestRejection) throw new Error("A Telegram API request rejection is active.");
-      requestRejection = { method, skip, bodyIncludes, times, retryAfter, reset };
+      requestRejection = { method, skip, bodyIncludes, times, retryAfter, reset, description };
     },
     holdNextResponse({ method, skip = 0 }) {
       assertLeaseHealthy();

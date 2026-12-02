@@ -1,10 +1,12 @@
 import { isTerminalSessionStatus } from "../../../config/sessions/types.js";
 import { persistGatewaySessionLifecycleEvent } from "../../../gateway/session-lifecycle-state.js";
+import { isAgentEventLifecycleGenerationCurrent } from "../../../infra/agent-events.js";
 import { loadSessionEntryByKey } from "../announce/subagent-announce-delivery.runtime.js";
 import { resolveSubagentChildAuthority } from "./subagent-child-owner-match.js";
 import {
   SUBAGENT_ENDED_REASON_COMPLETE,
   SUBAGENT_ENDED_REASON_ERROR,
+  SUBAGENT_RESTART_INTERRUPTED_ERROR,
 } from "./subagent-lifecycle-events.js";
 import type { createSubagentRegistryCompletionRuntime } from "./subagent-registry-completion-runtime.js";
 import { subagentRegistryLog } from "./subagent-registry-lifecycle-log.js";
@@ -35,17 +37,24 @@ export async function settleUnreachableYieldedSubagentRun(params: {
   entry: SubagentRunRecord;
   readScope?: Pick<SweepReadScope, "completionCurrent">;
   complete: CompleteRun;
-  requesterEnded?: boolean;
 }): Promise<boolean> {
   const { runId, entry, readScope, complete } = params;
-  let requesterEnded = params.requesterEnded;
-  if (isYieldedSubagentRun(entry) && entry.waitForMessage && requesterEnded === undefined) {
+  let requesterEnded = false;
+  if (isYieldedSubagentRun(entry) && entry.waitForMessage) {
+    // An unclaimed wait belongs to the session across turns. Only a real
+    // continuation claim makes the requester's committed turn end close it.
     const requester = await loadSessionEntryByKey(
       entry.requesterSessionKey,
       entry.requesterAgentId,
     );
+    const requesterCompletion = subagentRuns.getRequesterCompletion(entry);
     requesterEnded =
-      !requester || requester.archivedAt !== undefined || isTerminalSessionStatus(requester.status);
+      requesterCompletion?.ended === true ||
+      !requester ||
+      requester.archivedAt !== undefined ||
+      (requesterCompletion !== undefined &&
+        isTerminalSessionStatus(requester.status) &&
+        requester.lastRunId === requesterCompletion.runId);
   }
   const retired = subagentRuns.isCompletionAuthorityRetired(entry);
   if (requesterEnded && !retired && isYieldedSubagentRun(entry) && entry.waitForMessage) {
@@ -74,6 +83,12 @@ export async function settleUnreachableYieldedSubagentRun(params: {
   if (continuation?.state !== "unreachable") {
     return false;
   }
+  subagentRegistryLog.warn("Settling unreachable yielded subagent", {
+    runId,
+    requesterSessionKey: entry.requesterSessionKey,
+    reason: continuation.error,
+    yieldedAt: entry.execution.endedAt,
+  });
   // An outcome the yield already recorded is kept, as a collector that yields now ends with its
   // yielded turn as its result; only a run with no recorded outcome takes the diagnostic error.
   const outcome = entry.execution.outcome ?? {
@@ -123,9 +138,6 @@ export async function settleUnreachableYieldedSubagentRun(params: {
   return true;
 }
 
-const SUBAGENT_RESTART_INTERRUPTED_ERROR =
-  "The Gateway stopped before this subagent finished. Its run did not survive the restart; inspect its saved work before retrying.";
-
 /**
  * Settles a running row hydrated from an earlier Gateway process. Restore retires its
  * completion authority and no process reconstructs child execution, so without a
@@ -145,9 +157,11 @@ export async function settleRestartInterruptedSubagentRun(params: {
   if (
     hasSubagentRunEnded(entry) ||
     isYieldedSubagentRun(entry) ||
-    entry.killIntent !== undefined ||
-    entry.killReconciliation !== undefined ||
-    !subagentRuns.isCompletionAuthorityRetired(entry) ||
+    // Fresh requester custody owns the notice; the retired process cannot send it.
+    (subagentRuns.isCompletionAuthorityRetired(entry) && entry.expectsCompletionMessage === true) ||
+    // Wall-clock time alone cannot turn this Gateway's registered child into a crash orphan.
+    (entry.execution.lifecycleGeneration !== undefined &&
+      isAgentEventLifecycleGenerationCurrent(entry.execution.lifecycleGeneration)) ||
     // Only an earlier process could have owned this execution; this process never did.
     !(entry.createdAt < processStartedAt) ||
     isSubagentRunLive(entry) ||
@@ -167,6 +181,8 @@ export async function settleRestartInterruptedSubagentRun(params: {
       recoveryCurrent: readScope?.completionCurrent,
       endedAt: now,
       outcome: { status: "error", error: SUBAGENT_RESTART_INTERRUPTED_ERROR },
+      // The dead execution cannot publish another reply; the completion owner keeps any saved one.
+      terminalReply: { disposition: "empty" },
       reason: SUBAGENT_ENDED_REASON_ERROR,
       sendFarewell: true,
       accountId: entry.requesterOrigin?.accountId,

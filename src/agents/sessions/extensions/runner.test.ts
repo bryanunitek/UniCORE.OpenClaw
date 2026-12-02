@@ -1,3 +1,4 @@
+import type { AssistantMessage, UserMessage } from "openclaw/plugin-sdk/llm";
 import { expect, it, vi } from "vitest";
 import {
   IncognitoSessionEndedError,
@@ -78,10 +79,7 @@ async function expectFatal(runner: ExtensionRunner, invoke: Invoke, failure: Err
   expect(report).not.toHaveBeenCalled();
 }
 
-const buildMessages = (): [
-  ReturnType<typeof makeAgentUserMessage>,
-  ReturnType<typeof makeAgentAssistantMessage>,
-] => [
+const buildMessages = (): [UserMessage, AssistantMessage] => [
   makeAgentUserMessage({ content: [{ type: "text", text: "hello" }] }),
   makeAgentAssistantMessage({ content: [{ type: "text", text: "hi" }] }),
 ];

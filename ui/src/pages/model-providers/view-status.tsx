@@ -1,30 +1,93 @@
 import type { ModelAuthStatusProfile, ModelsProbeResult } from "../../api/types.ts";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { providerUsageAttention } from "../../components/solid/provider-usage.tsx";
 import { SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { registerSettingsEnglish } from "../../i18n/locales/en-settings.ts";
+import {
+  hasRoutineOAuthExpiry,
+  isAccessTokenExpiry,
+  isOAuthRefreshPending,
+} from "../../lib/model-auth.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import type { ModelProviderRowMessage } from "./config-mutation.ts";
 import type { ModelProviderAuthKind, ModelProviderCard } from "./data.ts";
 
 registerEnglishCatalog(registerSettingsEnglish);
 
-/** The auth owner supplies a reason for unusable grants, not for routine access expiry. */
-export function isAccessTokenExpiry(profile: ModelAuthStatusProfile): boolean {
+/** A failed refresh or a lost grant: only a fresh sign-in recovers the account. */
+export function needsOAuthSignIn(profile: ModelAuthStatusProfile): boolean {
   return (
     profile.type === "oauth" &&
-    (profile.status === "expiring" || profile.status === "expired") &&
-    profile.reasonCode === undefined
+    (profile.reasonCode === "refresh_failed" ||
+      profile.reasonCode === "missing_credential" ||
+      (profile.refreshExpiresAt !== undefined && profile.refreshExpiresAt <= Date.now()))
   );
 }
 
-export function profileAuthProblem(profile: ModelAuthStatusProfile): string | undefined {
-  if (profile.type !== "oauth") {
+function profileAuthProblem(profile: ModelAuthStatusProfile): string | undefined {
+  if (!needsOAuthSignIn(profile)) {
     return undefined;
   }
-  if (profile.reasonCode === "missing_credential") {
-    return "modelProviders.status.signInAgain";
+  return profile.reasonCode !== "missing_credential"
+    ? "modelProviders.status.signInExpired"
+    : "modelProviders.status.missing";
+}
+
+/** `quiet` keeps only an account's own problem; the provider row reports everything else. */
+export function profileStatus(
+  profile: ModelProviderCard["profiles"][number],
+  providerAuthRejected: boolean,
+  quiet = false,
+) {
+  const problem = profileAuthProblem(profile);
+  if (problem) {
+    return <SettingsStatus kind="danger" label={t(problem)} />;
   }
-  // The existing reason covers both pending and failed refresh markers, not just rejection.
-  return profile.reasonCode === "expired" ? "modelProviders.status.signInUnavailable" : undefined;
+  if (isOAuthRefreshPending(profile)) {
+    return <SettingsStatus kind="muted" label={t("modelProviders.status.refreshing")} />;
+  }
+  if (
+    isAccessTokenExpiry(profile) ||
+    (profile.externallyManaged && (profile.status === "expired" || profile.status === "expiring"))
+  ) {
+    return quiet ? undefined : (
+      <SettingsStatus
+        kind="muted"
+        label={t(
+          profile.externallyManaged
+            ? "modelProviders.status.managedExternally"
+            : "modelProviders.status.configured",
+        )}
+      />
+    );
+  }
+  switch (profile.status) {
+    case "ok":
+      if (quiet) {
+        return undefined;
+      }
+      return (
+        <SettingsStatus
+          kind={providerAuthRejected ? "muted" : "ok"}
+          label={t(
+            providerAuthRejected ? "modelProviders.status.configured" : "modelProviders.status.ok",
+          )}
+        />
+      );
+    case "static":
+      return quiet ? undefined : (
+        <SettingsStatus kind={"ok"} label={t("modelProviders.status.configured")} />
+      );
+    case "expiring":
+      // Its meta line already says when, and the provider row already says "Expiring".
+      return quiet && profile.expiry ? undefined : (
+        <SettingsStatus kind={"warn"} label={t("modelProviders.status.expiring")} />
+      );
+    case "expired":
+      return <SettingsStatus kind={"danger"} label={t("modelProviders.status.expired")} />;
+    default:
+      return <SettingsStatus kind={"muted"} label={t("modelProviders.status.missing")} />;
+  }
 }
 
 const AUTH_STATUS: Record<
@@ -79,15 +142,37 @@ export function needsAuthAttention(card: ModelProviderCard): boolean {
     return false;
   }
   // A rollup has no credential type. Unknown or mixed expiry retains its warning.
-  const expiring = card.profiles.filter((profile) => profile.status === card.auth?.kind);
-  return expiring.length === 0 || !expiring.every(isAccessTokenExpiry);
+  // A refresh in progress is routine too; it settles without the operator.
+  return !hasRoutineOAuthExpiry(card.auth.kind, card.profiles);
+}
+
+/**
+ * The row's status already speaks for an account that is the provider's only credential.
+ * With other credentials the row can't say which one failed, so a failing account keeps its word.
+ */
+export function providerStatusCoversAccount(card: ModelProviderCard): boolean {
+  return (
+    card.profiles.length === 1 &&
+    !card.apiKey &&
+    card.configApiKeys.length === 0 &&
+    (card.catalogStatus === "auth-rejected" || needsAuthAttention(card))
+  );
 }
 
 export function hasVerifiedProvider(card: ModelProviderCard): boolean {
   return card.catalogStatus === "ready" && !needsAuthAttention(card);
 }
 
-function probeStatus(result: ModelsProbeResult): {
+/** Codex samples one login; it doesn't report a pool shared by the other credentials. */
+export function hasSeparateAccountLimits(card: ModelProviderCard): boolean {
+  return (
+    card.id === "openai" &&
+    card.profiles.some((profile) => profile.type !== "api_key") &&
+    (card.profiles.length > 1 || Boolean(card.apiKey) || card.configApiKeys.length > 0)
+  );
+}
+
+export function probeStatus(result: ModelsProbeResult): {
   kind: "ok" | "warn" | "danger";
   label: string;
 } {
@@ -99,20 +184,6 @@ function probeStatus(result: ModelsProbeResult): {
 }
 
 export function renderProviderStatus(card: ModelProviderCard, result?: ModelsProbeResult) {
-  if (card.checkingModels) {
-    return (
-      <SettingsStatus
-        kind="muted"
-        dot={false}
-        label={
-          <span class="model-providers__checking" role="status">
-            <span class="btn__spinner" aria-hidden="true" />
-            <span>{t("modelProviders.status.checking")}</span>
-          </span>
-        }
-      />
-    );
-  }
   if (card.catalogStatus === "auth-rejected") {
     // The card-wide outcome does not identify which saved credential was rejected.
     return <SettingsStatus kind="danger" label={t("modelProviders.status.denied")} />;
@@ -124,7 +195,7 @@ export function renderProviderStatus(card: ModelProviderCard, result?: ModelsPro
     return <SettingsStatus kind={"warn"} label={t("modelProviders.status.modelsUnavailable")} />;
   }
   // A successful catalog lists models; it does not prove inference access.
-  // No model means inference was not attempted; preserve the credential/setup status.
+  // No inference was attempted without a model; keep the known setup status.
   const checked = result && result.status !== "no_model" && probeStatus(result);
   if (checked && checked.kind !== "ok") {
     return <SettingsStatus {...checked} />;
@@ -132,18 +203,19 @@ export function renderProviderStatus(card: ModelProviderCard, result?: ModelsPro
   if (!isProviderUsable(card)) {
     return renderAuthStatus(card.auth);
   }
-  const verified = hasVerifiedProvider(card);
-  const ready = verified && card.availableModelCount > 0;
+  const attention = hasSeparateAccountLimits(card) ? undefined : providerUsageAttention(card.usage);
+  if (attention) {
+    return <SettingsStatus kind={attention.kind} label={attention.label} />;
+  }
+  // Unverified credentials have nothing to report; the row already names them.
+  if (!hasVerifiedProvider(card)) {
+    return undefined;
+  }
+  const ready = card.availableModelCount > 0;
   return (
     <SettingsStatus
       kind={ready ? "ok" : "muted"}
-      label={t(
-        ready
-          ? "modelProviders.status.ready"
-          : verified
-            ? "modelProviders.status.ok"
-            : "modelProviders.status.configured",
-      )}
+      label={t(ready ? "modelProviders.status.ready" : "modelProviders.status.ok")}
     />
   );
 }
@@ -154,13 +226,17 @@ export function renderMutationMessage(message: ModelProviderRowMessage | undefin
   }
   return (
     <>
-      <div class={["callout", message.kind]} role={message.kind === "error" ? "alert" : "status"}>
+      <InlineAlert
+        tone={
+          message.kind === "error" ? "danger" : message.kind === "warning" ? "warning" : "success"
+        }
+      >
         {message.text}
-      </div>
+      </InlineAlert>
       {message.warning ? (
-        <div class="callout warning" role="status">
+        <InlineAlert tone="warning" role="status">
           {message.warning}
-        </div>
+        </InlineAlert>
       ) : undefined}
     </>
   );

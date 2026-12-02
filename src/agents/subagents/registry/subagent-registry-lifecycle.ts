@@ -1,6 +1,5 @@
 import pLimit from "p-limit";
 import type { ProgressContinuationState } from "../../../channels/progress-continuation.js";
-import { pluginInvocationContext } from "../../../plugins/plugin-instance-scope.js";
 import {
   getCanonicalGatewayContextResolver,
   getGatewayContextResolver,
@@ -19,11 +18,6 @@ import {
   type PreparedRequesterCronAuthority,
 } from "../requester-cron-authority.js";
 import {
-  ensureCompletionState,
-  ensureDeliveryState,
-  getDeliveryLastError,
-} from "./subagent-delivery-state.js";
-import {
   resumeAncestorCleanup,
   startSubagentAnnounceCleanupFlow,
 } from "./subagent-registry-lifecycle-announce-cleanup.js";
@@ -36,10 +30,8 @@ import type {
   RequesterSettleWakeWait,
   SubagentLifecycleOptions,
 } from "./subagent-registry-lifecycle-context.js";
-import { refreshFrozenResultFromSession } from "./subagent-registry-lifecycle-delivery.js";
 import {
   finalizeResumedAnnounceGiveUp,
-  finalizeResumedAnnounceGiveUpInBackground,
   resumeSubagentAfterDrain,
 } from "./subagent-registry-lifecycle-finalize-cleanup.js";
 import {
@@ -397,15 +389,13 @@ export class SubagentLifecycleController {
     };
     // Restored work shares the Gateway's recovery capacity. Reserve its root before
     // waiting, then revalidate authority when capacity becomes available.
-    return pluginInvocationContext.exit(() =>
-      withoutGatewayToolCallerIdentity(() =>
-        runWithGatewayDetachedWorkContinuation(() => {
-          if (!this.restoredRequesterSettleWakeRuns.has(getSubagentRunRuntimeKey(entry))) {
-            return runCurrent(() => {});
-          }
-          return this.runBackgroundWork(entry, runCurrent);
-        }, "subagents:lifecycle-wake"),
-      ),
+    return withoutGatewayToolCallerIdentity(() =>
+      runWithGatewayDetachedWorkContinuation(() => {
+        if (!this.restoredRequesterSettleWakeRuns.has(getSubagentRunRuntimeKey(entry))) {
+          return runCurrent(() => {});
+        }
+        return this.runBackgroundWork(entry, runCurrent);
+      }, "subagents:lifecycle-wake"),
     );
   };
 
@@ -436,32 +426,29 @@ export class SubagentLifecycleController {
     // Task finalization can make the run disappear from suspension blockers
     // before browser/MCP retirement and cleanup delivery hand off. Own this
     // entire transition as an independent root so that boundary stays atomic.
-    // Callers can retain a closed plugin invocation scope in ALS. This owner
-    // starts fresh plugin calls without changing Gateway or completion authority.
-    await pluginInvocationContext.exit(() =>
-      runWithGatewayIndependentRootWorkContinuation(async () => {
-        const entry = completeParams.expectedEntry
-          ? getCurrentSubagentRunOwner(this.options.runs, completeParams.expectedEntry)
-          : this.options.runs.get(completeParams.runId);
-        const identity = entry && this.trackRun(entry);
+    // Callers can detach while retaining parent ALS, so nesting is intentional.
+    await runWithGatewayIndependentRootWorkContinuation(async () => {
+      const entry = completeParams.expectedEntry
+        ? getCurrentSubagentRunOwner(this.options.runs, completeParams.expectedEntry)
+        : this.options.runs.get(completeParams.runId);
+      const identity = entry && this.trackRun(entry);
+      if (identity) {
+        this.terminalEffectUsers.set(identity, (this.terminalEffectUsers.get(identity) ?? 0) + 1);
+      }
+      try {
+        await completeSubagentRunAttempt(this, completeParams);
+      } finally {
         if (identity) {
-          this.terminalEffectUsers.set(identity, (this.terminalEffectUsers.get(identity) ?? 0) + 1);
-        }
-        try {
-          await completeSubagentRunAttempt(this, completeParams);
-        } finally {
-          if (identity) {
-            const count = (this.terminalEffectUsers.get(identity) ?? 1) - 1;
-            if (count) {
-              this.terminalEffectUsers.set(identity, count);
-            } else {
-              this.terminalEffectUsers.delete(identity);
-            }
+          const count = (this.terminalEffectUsers.get(identity) ?? 1) - 1;
+          if (count) {
+            this.terminalEffectUsers.set(identity, count);
+          } else {
+            this.terminalEffectUsers.delete(identity);
           }
-          this.pruneRetiredRuns([completeParams.runId]);
         }
-      }, "subagents:lifecycle-complete"),
-    );
+        this.pruneRetiredRuns([completeParams.runId]);
+      }
+    }, "subagents:lifecycle-complete");
   };
 
   completeCleanupBookkeeping = (params: CleanupBookkeepingParams) =>
@@ -470,52 +457,14 @@ export class SubagentLifecycleController {
   resumeAncestorCleanup = (settledEntry: SubagentRunRecord): void =>
     resumeAncestorCleanup(this, settledEntry);
 
-  static discardTerminalDelivery(this: void, entry: SubagentRunRecord, completedAt: number): void {
-    const delivery = ensureDeliveryState(entry);
-    const payload = delivery.payload;
-    delivery.discardedAt = completedAt;
-    delivery.discardReason = "expired";
-    delivery.discardedPayloadSummary = {
-      requesterSessionKey: payload?.requesterSessionKey ?? entry.requesterSessionKey,
-      childSessionKey: payload?.childSessionKey ?? entry.childSessionKey,
-      childRunId: payload?.childRunId ?? entry.runId,
-      endedAt: payload?.endedAt ?? entry.execution.endedAt,
-      status: payload?.outcome?.status ?? entry.execution.outcome?.status,
-      lastError: getDeliveryLastError(entry) ?? null,
-    };
-    Object.assign(delivery, {
-      status: "discarded",
-      queueId: undefined,
-      payload: undefined,
-      createdAt: undefined,
-      lastError: undefined,
-      announcedAt: undefined,
-      suspendedAt: undefined,
-      suspendedReason: undefined,
-    });
-    Object.assign(entry, { wakeOnDescendantSettle: undefined, cleanupHandled: true });
-    const completion = ensureCompletionState(entry);
-    Object.assign(completion, { fallbackResultText: undefined, fallbackCapturedAt: undefined });
-    entry.cleanupCompletedAt = completedAt;
-  }
-
   finalizeResumedAnnounceGiveUp = (params: Parameters<typeof finalizeResumedAnnounceGiveUp>[1]) =>
     finalizeResumedAnnounceGiveUp(this, params);
-
-  finalizeResumedAnnounceGiveUpInBackground = (
-    runId: string,
-    entry: SubagentRunRecord,
-    reason: "expiry" | "permanent_failure",
-  ) => finalizeResumedAnnounceGiveUpInBackground(this, runId, entry, reason);
 
   resumeAfterDrain = (
     runId: string,
     entry: SubagentRunRecord,
     stateContext: OpenClawStateWorkerContext,
   ) => resumeSubagentAfterDrain(this, runId, entry, stateContext);
-
-  refreshFrozenResultFromSession = (sessionKey: string) =>
-    refreshFrozenResultFromSession(this, sessionKey);
 
   markRequesterSettleWakeRestored = (entry: SubagentRunRecord): void => {
     const current = getCurrentSubagentRunOwner(this.options.runs, entry);
@@ -557,16 +506,12 @@ export class SubagentLifecycleController {
       ...params,
       runs: this.options.runs,
       assertCurrent: () =>
-        subagentRuns.runWithCompletionAuthority(
-          params.expected,
-          () => {
-            params.assertCurrent();
-            if (this.newerGenerationOwnsSession(params.expected)) {
-              throw new Error("Steered completion no longer owns its execution");
-            }
-          },
-          { requireRetainedAuthority: true },
-        ),
+        subagentRuns.runWithCompletionAuthority(params.expected, () => {
+          params.assertCurrent();
+          if (this.newerGenerationOwnsSession(params.expected)) {
+            throw new Error("Steered completion no longer owns its execution");
+          }
+        }),
     });
   };
 

@@ -39,6 +39,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { registerRpcSource } from "../../sessions/session-controller.rpc-sources.js";
 import { handleChatSend } from "./chat-send-handler.js";
 import {
+  armTestProducer,
   createActiveRun,
   createChatAbortContext,
   invokeChatAbortHandler,
@@ -144,40 +145,37 @@ function appendStopCanary(
   ).toBe(true);
 }
 
-it.each([null, "stale"] as const)(
-  "typed Stop stops current work from an empty or stale view (%s)",
-  async (expectedLeafEntryId) => {
-    const test = createGuardedStopFixture();
-    const selected = test.parent;
-    appendStopCanary(selected, "current-leaf", "selected conversation");
-    await waitForSessionTranscriptProjection(selected);
-    const before = await loadTranscriptEvents(selected);
-    const active = createActiveRun(selected.sessionKey, { ...selected, runId: "parent" });
-    const queued = createActiveRun(selected.sessionKey, {
-      ...selected,
-      runId: "queued",
-      queued: true,
-    });
-    registerRpcSource("parent", active);
-    registerRpcSource("queued", queued);
-    const respond = await test.send(selected.sessionKey, {
-      expectedLeafEntryId,
-      sessionId: "previous-session",
-    });
+it("typed Stop stops the chat's current work whatever leaf or session id the sender saw", async () => {
+  const test = createGuardedStopFixture();
+  const selected = test.parent;
+  appendStopCanary(selected, "current-leaf", "selected conversation");
+  await waitForSessionTranscriptProjection(selected);
+  const before = await loadTranscriptEvents(selected);
+  const active = createActiveRun(selected.sessionKey, { ...selected, runId: "parent" });
+  const queued = createActiveRun(selected.sessionKey, {
+    ...selected,
+    runId: "queued",
+    queued: true,
+  });
+  registerRpcSource("parent", active);
+  registerRpcSource("queued", queued);
+  const respond = await test.send(selected.sessionKey, {
+    expectedLeafEntryId: "stale",
+    sessionId: "previous-session",
+  });
 
-    expect(respond).toHaveBeenCalledWith(true, {
-      ok: true,
-      aborted: true,
-      runIds: ["queued", "parent"],
-    });
-    expect(active.input.abortSignal.aborted).toBe(true);
-    expect(queued.input.abortSignal.aborted).toBe(true);
-    expect(rpcSourceTesting.has("queued")).toBe(false);
-    expect(test.otherRun.input.abortSignal.aborted).toBe(false);
-    expect(loadSessionEntryReadOnly(test.other)?.sessionId).toBe(test.other.sessionId);
-    expect(await loadTranscriptEvents(selected)).toEqual(before);
-  },
-);
+  expect(respond).toHaveBeenCalledWith(true, {
+    ok: true,
+    aborted: true,
+    runIds: ["queued", "parent"],
+  });
+  expect(active.input.abortSignal.aborted).toBe(true);
+  expect(queued.input.abortSignal.aborted).toBe(true);
+  expect(rpcSourceTesting.has("queued")).toBe(false);
+  expect(test.otherRun.input.abortSignal.aborted).toBe(false);
+  expect(loadSessionEntryReadOnly(test.other)?.sessionId).toBe(test.other.sessionId);
+  expect(await loadTranscriptEvents(selected)).toEqual(before);
+});
 
 it.each(["replacement", "branch"] as const)(
   "typed Stop does not cancel work started after it (parent %s) and settles only its captured output",
@@ -187,6 +185,7 @@ it.each(["replacement", "branch"] as const)(
     const parent = createActiveRun(test.parent.sessionKey, { ...test.parent, runId: "parent" });
     registerRpcSource("parent", parent);
     test.context.chatRunState.getOrCreate("parent").buffer = "captured parent partial";
+    armTestProducer(test.context, "parent", parent);
     let successor: ReturnType<typeof createActiveRun> | undefined;
     let successorQueue: ReturnType<typeof createActiveRun> | undefined;
     let successorChild: ReturnType<typeof test.child> | undefined;
@@ -247,6 +246,7 @@ it.each(["replacement", "branch"] as const)(
         (await getSubagentRunByChildSessionKey(successorDescendant.sessionKey))?.execution.status,
       ).toBe("queued");
       expect(successorDescendant.start).not.toHaveBeenCalled();
+      await parent.adapter.abortedPartialSave;
       const events = await loadTranscriptEvents(replacement);
       expect(events).toContainEqual(
         expect.objectContaining({
@@ -257,7 +257,7 @@ it.each(["replacement", "branch"] as const)(
         expect(events).toContainEqual(
           expect.objectContaining({
             message: expect.objectContaining({
-              content: [{ type: "text", text: "captured parent partial" }],
+              openclawDisplayContent: [{ type: "text", text: "captured parent partial" }],
               openclawAbort: expect.objectContaining({ origin: "stop-command", runId: "parent" }),
             }),
           }),
@@ -527,6 +527,7 @@ it.each([
     if (parent) {
       registerRpcSource("parent", parent);
       context.chatRunState.getOrCreate("parent").buffer = "partial parent reply";
+      armTestProducer(context, "parent", parent);
     }
     const canCascade = kind === "owned" || kind === "orphan";
     try {
@@ -563,6 +564,7 @@ it.each([
       } else {
         await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
       }
+      await parent?.adapter.abortedPartialSave;
       const events = await loadTranscriptEvents({
         storePath,
         sessionKey,
@@ -573,7 +575,7 @@ it.each([
         expect(events).toContainEqual(
           expect.objectContaining({
             message: expect.objectContaining({
-              content: [{ type: "text", text: "partial parent reply" }],
+              openclawDisplayContent: [{ type: "text", text: "partial parent reply" }],
               openclawAbort: expect.objectContaining({
                 aborted: true,
                 origin: "stop-command",

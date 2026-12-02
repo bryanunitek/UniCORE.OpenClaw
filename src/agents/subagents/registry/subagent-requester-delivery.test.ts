@@ -13,7 +13,20 @@ import {
 } from "./subagent-registry-state.fixture.test-support.js";
 import { readSubagentRun } from "./subagent-registry.store.sqlite.js";
 
-const fixture = useTempSessionsFixture("requester-consumption-");
+const fixture = useTempSessionsFixture("requester-delivery-");
+const runId = "announce:synthetic-batch";
+const raw = () =>
+  createSubagentStoreRunFixture({
+    completionTarget: "parent",
+    delivery: {
+      status: "pending",
+      requesterDelivery: {
+        state: "waiting",
+        runId,
+        blockingRunId: "settling-requester",
+      },
+    },
+  });
 beforeEach(() => {
   vi.stubEnv("OPENCLAW_STATE_DIR", path.resolve(fixture.sessionsDir(), "../../.."));
 });
@@ -22,71 +35,80 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it.each([false, true, "ambiguous"] as const)(
-  "settles a persisted consumed input after restart (answered=%s)",
-  (answered) => {
-    const entry = createSubagentStoreRunFixture({
-      requesterSettleWake: { status: "dispatching", attemptCount: 1, batchRunIds: ["run-one"] },
-    });
-    saveSubagentRegistryToSqlite(new Map([[entry.runId, entry]]));
+it.for([
+  { kind: "requesterBatch", visibleFinal: false },
+  { kind: "requesterBatch", visibleFinal: true },
+  { kind: "settleInHistory", visibleFinal: false },
+  { kind: "settleInHistory", visibleFinal: true },
+] as const)(
+  "retains committed consumption when a continuation is cancelled (%j)",
+  async ({ kind, visibleFinal }) => {
+    const batch = [raw(), { ...raw(), runId: "second-result" }].map((entry) =>
+      Object.assign(entry, {
+        requesterSettleWake: {
+          status: "dispatching" as const,
+          attemptCount: 1,
+          yieldedFinalDeliverable: visibleFinal || undefined,
+          batchRunIds: [raw().runId, "second-result"],
+        },
+      }),
+    );
+    saveSubagentRegistryToSqlite(new Map(batch.map((entry) => [entry.runId, entry])));
     let database = openOpenClawStateDatabase();
     runOpenClawStateWriteTransaction(
       () =>
         mutateSubagentCompletionInDatabase(database, {
           kind: "requesterWake",
-          entries: [{ subagent: entry }],
-          operation: {
-            kind: "requesterDelivery",
-            fact: { state: "consumed", runId: "requester-turn", at: 50 },
-          },
+          entries: batch.map((subagent) => ({ subagent })),
+          operation: { kind: "requesterDelivery", fact: { state: "consumed", runId, at: 50 } },
         }),
       { database },
     );
     closeOpenClawStateDatabaseForTest();
     database = openOpenClawStateDatabase();
-    const restored = readSubagentRun(database, entry.runId)!;
-    expect(restored.delivery?.requesterDelivery).toEqual({
-      state: "consumed",
-      runId: "requester-turn",
-      at: 50,
-    });
-    runOpenClawStateWriteTransaction(
-      () =>
-        mutateSubagentCompletionInDatabase(database, {
-          kind: "requesterBatch",
-          entries: [{ subagent: restored }],
-          now: 100,
-          outcome:
-            answered === "ambiguous"
-              ? {
-                  delivered: false,
-                  path: "direct",
-                  disposition: "ambiguous",
-                  error: "send identity missing",
-                }
-              : answered
-                ? {
-                    delivered: false,
-                    path: "direct",
-                    finalAssistantVisibleText: "answer",
-                    reason: "message_tool_delivery_missing",
-                    disposition: "permanent_failure",
-                  }
-                : { delivered: false, path: "direct", error: "provider unavailable" },
-        }),
-      { database },
-    );
-    closeOpenClawStateDatabaseForTest();
-    database = openOpenClawStateDatabase();
-    const settled = readSubagentRun(database, entry.runId)!;
-    expect(settled.delivery?.requesterDelivery?.state).toBe("consumed");
-    expect(settled.delivery?.status).toBe(answered ? "failed" : "delivered");
-    expect(settled.requesterSettleWake).toBeUndefined();
-    if (answered === "ambiguous") {
-      expect(settled.delivery?.disposition).toBe("ambiguous");
+    for (const entry of batch) {
+      expect(readSubagentRun(database, entry.runId)?.delivery?.requesterDelivery).toMatchObject({
+        state: "consumed",
+        runId,
+      });
     }
-    expect(settled.delivery?.lastDropReason).toBe(
-      answered === true ? "message_tool_delivery_missing" : undefined,
+    const result = runOpenClawStateWriteTransaction(
+      () =>
+        kind === "requesterBatch"
+          ? mutateSubagentCompletionInDatabase(database, {
+              kind,
+              // Restart reads the committed registry fact without the requester transcript.
+              entries: batch.map((entry) => ({
+                subagent: readSubagentRun(database, entry.runId)!,
+              })),
+              now: 100,
+              outcome: {
+                delivered: false,
+                path: "direct",
+                reason: "delivery_suppressed",
+              },
+            })
+          : {
+              records: batch.flatMap(
+                (subagent) =>
+                  mutateSubagentCompletionInDatabase(database, {
+                    kind,
+                    subagent,
+                    now: 100,
+                  }).records,
+              ),
+            },
+      { database },
     );
+    expect(result.records).toHaveLength(2);
+    for (const { subagent } of result.records) {
+      expect(subagent.delivery).toMatchObject({
+        status: "delivered",
+        requesterDelivery: { state: "consumed", runId },
+      });
+      if (kind === "requesterBatch") {
+        expect(subagent.requesterSettleWake).toBeUndefined();
+      }
+    }
   },
 );

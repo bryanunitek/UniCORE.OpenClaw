@@ -132,8 +132,8 @@ async function run(turnCount: number) {
           lifecycle: { readYieldState: () => ({ yieldDetected: false }) },
         } as unknown as EmbeddedAttemptExecutionPhaseInput;
         owner.installEmbeddedAttemptStreamGuards(input, {
-          isToolBoundarySafe: () => true,
           onRejectedProviderReplayRepaired: () => assert.fail("unexpected repair"),
+          isToolBoundarySafe: () => false,
           onIdleTimeout: (error) => {
             throw error;
           },

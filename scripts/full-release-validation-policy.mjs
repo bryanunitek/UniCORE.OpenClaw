@@ -48,7 +48,7 @@ export {
 
 function validateReleaseAdvisoryJobs(value, expected = []) {
   const recorded = value === undefined ? [] : value;
-  if (!Array.isArray(recorded) || jsonSha256(recorded) !== jsonSha256(expected)) {
+  if (!isDeepStrictEqual(recorded, expected)) {
     throw new Error("Release advisory jobs differ from the release policy evidence");
   }
   return expected;
@@ -437,6 +437,25 @@ export function classifyReleaseGhTransportError(error) {
   return TRANSIENT_GH_TRANSPORT_PATTERN.test(text) ? "transient" : "ambiguous";
 }
 
+export function evidenceReadRetryDelay(args, error, attempt) {
+  // Only these argument shapes are GETs; fields, input, methods, and GraphQL
+  // can mutate state and must never acquire retries through this read wrapper.
+  const isGet =
+    args[0] === "api" &&
+    /^(?:repos\/|rate_limit$)/u.test(args[1] ?? "") &&
+    (args.length === 2 || (args.length === 3 && args[2] === "--allow-escape-sequences"));
+  const diagnostic = `${error?.message ?? ""}\n${error?.stderr ?? ""}`;
+  if (
+    !isGet ||
+    attempt >= 3 ||
+    /HTTP [1-4][0-9]{2}\b/u.test(diagnostic) ||
+    classifyReleaseGhTransportError(error) !== "transient"
+  ) {
+    throw error;
+  }
+  return 2_000 * 2 ** attempt;
+}
+
 // GitHub can persistently 5xx one page size of an attempt-jobs listing (for example a
 // rerun attempt carrying forward hundreds of jobs) while smaller pages of the same
 // listing succeed. Each size reads the complete paginated listing, so results never
@@ -448,9 +467,29 @@ export function isReleaseGhServerError(error) {
   return GH_SERVER_ERROR_PATTERN.test(releaseGhTransportErrorText(error));
 }
 
-export async function readReleaseJobListing(readListing) {
-  for (const [index, perPage] of RELEASE_JOB_LISTING_PAGE_SIZES.entries()) {
-    const smallerPageFallback = index < RELEASE_JOB_LISTING_PAGE_SIZES.length - 1;
+export function releaseWatcherJobName(name) {
+  switch (name) {
+    case "Release Decision / Watch":
+      return "Release Decision";
+    case "Diagnostic Drain / Watch":
+      return "Diagnostic Drain";
+    default:
+      return name;
+  }
+}
+
+export async function readReleaseJobListing(
+  readListing,
+  pageSizes = RELEASE_JOB_LISTING_PAGE_SIZES,
+) {
+  if (
+    !pageSizes.length ||
+    pageSizes.some((size) => !RELEASE_JOB_LISTING_PAGE_SIZES.includes(size))
+  ) {
+    throw new Error("Invalid release job page size");
+  }
+  for (const [index, perPage] of pageSizes.entries()) {
+    const smallerPageFallback = index < pageSizes.length - 1;
     try {
       return await readListing(perPage, { smallerPageFallback });
     } catch (error) {
@@ -798,7 +837,7 @@ export function validateReleaseChildDispatchBinding({
   if (childReuse) {
     const witnesses = [...String(log).matchAll(/\bFRV_CHILD_REUSE_SHA256=([a-f0-9]{64})\b/gu)];
     if (witnesses.length !== 1 || witnesses[0][1] !== releaseChildReuseSha256(childReuse)) {
-      throw new Error("release child reuse adoption witness mismatch: " + child.key);
+      throw new Error(`release child reuse adoption witness mismatch: ${child.key}`);
     }
   }
   const escapedRepo = String(repository).replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -1666,6 +1705,17 @@ export function planReleaseChildRerun({ childKey, jobs }) {
   if (failed.length === 1 && failed[0] === FULL_RELEASE_CHILD_EVIDENCE_JOB) {
     return { failed, mode: "receipt", producer: FULL_RELEASE_CHILD_EVIDENCE_JOB };
   }
+  // The artifact seal depends on the entire npm stage. Retrying its one failed
+  // leaf also reruns the seal; neither failure is waived or posted separately.
+  const npmLeaf = failed.filter((name) => name.startsWith("Prepare npm artifacts / "));
+  if (
+    childKey === "artifact:npm" &&
+    failed.length === 2 &&
+    npmLeaf.length === 1 &&
+    failed.includes("Seal artifact producer receipt")
+  ) {
+    return { failed, jobName: npmLeaf[0], mode: "single-job" };
+  }
   if (failed.length !== 1) {
     throw new Error(
       `${childKey} has ${failed.length} blocking failed jobs; refusing a multi-job rerun because GitHub can create persistent duplicate jobs. Start a fresh all-group FRV instead`,
@@ -1712,9 +1762,9 @@ function releaseState(cancelled, activeRunIds, blockers, errors) {
   );
 }
 
-function releaseChildBlockers(selected, targetVersion) {
+function releaseChildBlockers(selected, targetVersion, targetSha) {
   const childJobBlockers = selected.flatMap((child) =>
-    evaluateReleaseChildPolicy({ child, targetVersion }).blockingJobs.map((job) => ({
+    evaluateReleaseChildPolicy({ child, targetVersion, targetSha }).blockingJobs.map((job) => ({
       child: child.key,
       conclusion: job.conclusion,
       job: job.name,
@@ -1736,7 +1786,7 @@ function releaseChildBlockers(selected, targetVersion) {
         child.runId &&
         child.runAttempt &&
         child.status === "completed" &&
-        !terminalPolicyPass(child, targetVersion) &&
+        !terminalPolicyPass(child, targetVersion, targetSha) &&
         !childJobBlockerKeys.has(`${child.key}:${child.runId}`),
     )
     .map((child) => ({
@@ -1759,6 +1809,7 @@ export function classifyReleaseSnapshot({
   extraErrors = [],
   localFailures = [],
   targetVersion,
+  targetSha,
 }) {
   const selected = children.filter((child) => child.selected);
   const active = selected.filter(
@@ -1767,7 +1818,7 @@ export function classifyReleaseSnapshot({
   const childErrors = selected.flatMap((child) =>
     (child.errors ?? []).filter((error) => error.kind !== "dispatch_missing"),
   );
-  const childBlockers = releaseChildBlockers(selected, targetVersion);
+  const childBlockers = releaseChildBlockers(selected, targetVersion, targetSha);
   const rawBlockers = [
     ...localFailures,
     ...extraBlockers,
@@ -1785,7 +1836,7 @@ export function classifyReleaseSnapshot({
     activeRunIds,
     advisoryJobs: selected.flatMap(releaseChildAdvisories),
     waivers: selected.flatMap((child) =>
-      evaluateReleaseChildPolicy({ child, targetVersion }).waivers.map((waiver) =>
+      evaluateReleaseChildPolicy({ child, targetVersion, targetSha }).waivers.map((waiver) =>
         Object.assign({}, waiver, { runId: child.runId, runAttempt: child.runAttempt }),
       ),
     ),
@@ -2001,7 +2052,7 @@ function validateExecutionPlanChildBindings(children, payload, expectedCoverage)
     for (const spec of coverage.children) {
       const child = children.find((entry) => entry.key === spec.key);
       // Reuse retains the original producer. Strict validation authenticates
-      // either its child workload closure or the whole-root changelog delta.
+      // either its sealed child evidence or the whole-root changelog delta.
       const producer =
         child.source === "reused"
           ? (payload.childReuse?.[spec.key] ?? reusedProducer ?? payload)
@@ -2514,6 +2565,7 @@ function verifyStateStructure(state, executionPlan, label, effectiveGates) {
     extraErrors: executionPlan.errors,
     localFailures: releasePlanGateFailures(effectiveGates),
     targetVersion: executionPlan.targetVersion,
+    targetSha: executionPlan.targetSha,
   });
   if (!isDeepStrictEqual(state.waivers, baseline.waivers)) {
     throw new Error(`${label} waivers differ from checked-in release tooling policy`);
@@ -2593,6 +2645,8 @@ function verifyStateTransition(decision, drain, executionPlan) {
         Object.entries(state.children).map(([key, child]) =>
           Object.assign({}, child, { key, jobs: child.timing.jobs }),
         ),
+        executionPlan.targetVersion,
+        executionPlan.targetSha,
       ).map((issue) => normalizeIssue(issue, "release_blocker")),
     ];
     const previous = new Map(

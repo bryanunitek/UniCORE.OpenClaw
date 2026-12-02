@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import type {
-  AgentSideConnection,
+  AgentContext,
   CancelNotification,
   PromptRequest,
   PromptResponse,
@@ -21,7 +21,7 @@ import { shortenHomePath } from "../utils.js";
 import { extractAttachmentsFromPrompt, extractTextFromPrompt } from "./event-mapper.js";
 import { parseSessionMeta } from "./session-mapper.js";
 import { AcpTranslatorAgentEvents } from "./translator.agent-events.js";
-import { AcpTranslatorDisconnects } from "./translator.disconnects.js";
+import { AcpTranslatorDisconnects, isGatewayCloseError } from "./translator.disconnects.js";
 import type {
   AcpAgentWaitResult,
   AcpPendingApprovalRelay,
@@ -60,21 +60,18 @@ function isAdminScopeProvenanceRejection(err: unknown): boolean {
   );
 }
 
-function isGatewayCloseError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return message.startsWith("gateway closed (");
-}
-
 export class AcpTranslatorPromptStream {
   private readonly pendingPrompts = new Map<string, AcpPendingPrompt>();
   private readonly pendingPromptAdmissions = new Map<string, AcpPendingPromptAdmission>();
   private readonly settlingPromptKeys = new Set<string>();
+  /** Session key each ACP session subscribed on the current Gateway connection. */
+  private readonly messageSubscriptions = new Map<string, { key: string; ready: Promise<void> }>();
   private readonly agentEvents: AcpTranslatorAgentEvents;
   private readonly disconnects: AcpTranslatorDisconnects;
   private stopped = false;
 
   constructor(
-    connection: AgentSideConnection,
+    connection: Pick<AgentContext, "request">,
     private readonly gateway: GatewayClient,
     private readonly opts: AcpServerOptions,
     private readonly sessionStore: AcpSessionStore,
@@ -132,6 +129,8 @@ export class AcpTranslatorPromptStream {
   }
 
   handleGatewayDisconnect(reason: string): void {
+    // The Gateway drops a connection's subscriptions when it closes.
+    this.messageSubscriptions.clear();
     this.disconnects.handleGatewayDisconnect(reason);
   }
 
@@ -310,6 +309,16 @@ export class AcpTranslatorPromptStream {
         throw new Error(`Prompt exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes`);
       }
 
+      const deliver = readBool(params["_meta"], ["deliver"]);
+      const restoreSubscription = () =>
+        this.subscribeSessionMessages(session.sessionId, session.sessionKey);
+      if (deliver) {
+        await restoreSubscription();
+        if (!this.ownsPromptAdmission(admission)) {
+          return { stopReason: "cancelled" };
+        }
+      }
+
       const abortController = new AbortController();
       const runId = randomUUID();
       this.sessionStore.setActiveRun(params.sessionId, runId, abortController);
@@ -319,7 +328,7 @@ export class AcpTranslatorPromptStream {
         attachments: attachments.length > 0 ? attachments : undefined,
         idempotencyKey: runId,
         thinking: readMetadataString(params["_meta"], ["thinking", "thinkingLevel"]),
-        deliver: readBool(params["_meta"], ["deliver"]),
+        deliver,
         timeoutMs: readNonNegativeInteger(params["_meta"], ["timeoutMs"]),
       };
 
@@ -329,6 +338,7 @@ export class AcpTranslatorPromptStream {
           sessionKey: session.sessionKey,
           ...(session.ledgerSessionId ? { ledgerSessionId: session.ledgerSessionId } : {}),
           idempotencyKey: runId,
+          restoreSubscription: deliver ? restoreSubscription : undefined,
           disconnectContext: this.disconnects.activeContext ?? undefined,
           resolve,
           reject,
@@ -435,6 +445,41 @@ export class AcpTranslatorPromptStream {
     }
   }
 
+  private subscribeSessionMessages(sessionId: string, key: string): Promise<void> {
+    const current = this.messageSubscriptions.get(sessionId);
+    if (current?.key === key) {
+      return current.ready;
+    }
+    const ready: Promise<void> = this.gateway
+      .request<void>("sessions.messages.subscribe", { key, subscriptionId: `acp:${sessionId}` })
+      .catch((err: unknown) => {
+        if (this.messageSubscriptions.get(sessionId)?.ready === ready) {
+          this.messageSubscriptions.delete(sessionId);
+        }
+        throw err;
+      });
+    this.messageSubscriptions.set(sessionId, { key, ready });
+    return ready;
+  }
+
+  async releaseSessionMessages(sessionId: string): Promise<void> {
+    const subscription = this.messageSubscriptions.get(sessionId);
+    if (!subscription) {
+      return;
+    }
+    this.messageSubscriptions.delete(sessionId);
+    try {
+      await subscription.ready;
+      await this.gateway.request("sessions.messages.unsubscribe", {
+        key: subscription.key,
+        subscriptionId: `acp:${sessionId}`,
+      });
+    } catch (err) {
+      // A closed Gateway connection already dropped its subscriptions.
+      this.log(`sessions.messages.unsubscribe failed for ${sessionId}: ${String(err)}`);
+    }
+  }
+
   async cancel(params: CancelNotification): Promise<void> {
     const session = this.sessionStore.getSession(params.sessionId);
     if (!session) {
@@ -476,17 +521,7 @@ export class AcpTranslatorPromptStream {
       pending.resolve({ stopReason: "cancelled" });
     }
 
-    try {
-      const abortParams = {
-        sessionKey: session.sessionKey,
-        runId: scopedRunId,
-      };
-      await (abortTimeoutMs === undefined
-        ? this.gateway.request("chat.abort", abortParams)
-        : this.gateway.request("chat.abort", abortParams, { timeoutMs: abortTimeoutMs }));
-    } catch (err) {
-      this.log(`cancel error: ${String(err)}`);
-    }
+    await this.disconnects.abortGatewayRun(session.sessionKey, scopedRunId, abortTimeoutMs);
     await Promise.all(closingAdmissions);
   }
 

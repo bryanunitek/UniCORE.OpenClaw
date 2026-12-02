@@ -1,3 +1,5 @@
+/// <reference lib="es2026.typedarrays" />
+
 import { gatewayCredentialScope } from "@openclaw/gateway-client/browser";
 import {
   DEVICE_AUTH_STORAGE_KEY_PREFIX,
@@ -10,18 +12,13 @@ import {
   normalizeDeviceAuthScopes,
 } from "../../../../src/shared/device-auth.js";
 import { getSafeLocalStorage } from "../../local-storage.ts";
-import { base64ToBytes, bytesToBase64 } from "../bytes-base64.ts";
-import { bytesToHex } from "../bytes-hex.ts";
+import { base64ToBytes } from "../bytes-base64.ts";
 
 export type {
   DeviceTokenSummary,
   PairedDevice,
   PendingDevice,
 } from "../../../../src/gateway/device-pairing-list.types.js";
-
-// Plain-HTTP origins lack crypto.subtle; load the pure-JS digest only when
-// fingerprinting an identity there. Secure contexts use the platform digest.
-const loadPureSha2 = () => import("@noble/hashes/sha2.js");
 
 type StoredIdentity = DeviceIdentity & {
   version: 1;
@@ -215,7 +212,7 @@ export function clearDeviceAuthToken(params: {
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
-  return bytesToBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
+  return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
 }
 
 function base64UrlDecode(input: string): Uint8Array {
@@ -230,9 +227,10 @@ async function fingerprintPublicKey(publicKey: Uint8Array): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (subtle) {
     const hash = await subtle.digest("SHA-256", publicKey.slice().buffer);
-    return bytesToHex(new Uint8Array(hash));
+    return new Uint8Array(hash).toHex();
   }
-  return bytesToHex((await loadPureSha2()).sha256(publicKey));
+  const { sha256 } = await import("@noble/hashes/sha2.js");
+  return sha256(publicKey).toHex();
 }
 
 async function generateIdentity(): Promise<DeviceIdentity> {
@@ -290,6 +288,26 @@ function readStoredDeviceIdentity(storage: Storage | null): StoredIdentity | nul
 }
 
 export async function loadOrCreateDeviceIdentity(): Promise<DeviceIdentity> {
+  // The asynchronous key generation must not let fresh tabs publish different
+  // identities for the same browser. Storage policy can deny exposed locks too.
+  let started = false;
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (locks) {
+      return await locks.request(DEVICE_IDENTITY_STORAGE_KEY, () => {
+        started = true;
+        return loadOrCreateDeviceIdentityUnlocked();
+      });
+    }
+  } catch (error) {
+    if (started) {
+      throw error;
+    }
+  }
+  return loadOrCreateDeviceIdentityUnlocked();
+}
+
+async function loadOrCreateDeviceIdentityUnlocked(): Promise<DeviceIdentity> {
   const storage = getSafeLocalStorage();
   const parsed = readStoredDeviceIdentity(storage);
   try {

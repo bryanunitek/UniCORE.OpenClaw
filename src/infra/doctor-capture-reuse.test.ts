@@ -8,7 +8,7 @@ import { parseUpdateRecoveryBackupManifest } from "../commands/backup-verify-man
 import type { DoctorMaintenanceParams } from "../commands/doctor-maintenance-types.js";
 import { beginDoctorMaintenance } from "../commands/doctor-maintenance.js";
 import { preserveDoctorOriginalState } from "../commands/doctor-original-capture.js";
-import * as declarations from "../plugins/doctor-contract-registry.js";
+import * as declarations from "../plugins/doctor-contract-preparation.js";
 import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
 import {
   closeOpenClawStateDatabaseAsync,
@@ -65,7 +65,6 @@ async function fixture() {
     OPENCLAW_UPDATE_IN_PROGRESS: undefined,
     OPENCLAW_UPDATE_RUN_ID: undefined,
     OPENCLAW_SERVICE_REPAIR_POLICY: "external",
-    OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER: undefined,
   };
   for (const [key, value] of Object.entries(fixtureEnv)) {
     vi.stubEnv(key, value);
@@ -96,7 +95,6 @@ async function fixture() {
         fullIntegrityCheck,
         root,
         env,
-        runtime,
         signal,
         assertCurrent: getOpenClawDatabaseMaintenanceScope()!.assertAdmission,
       });
@@ -160,6 +158,29 @@ it("reuses a sealed standalone baseline only while the complete source is unchan
   );
 });
 
+it("captures declared SQLite sidecar roots through their database image and reuses it", async () => {
+  const f = await fixture();
+  // Mirrors memory-core's legacy index declarations: the database plus every sidecar suffix.
+  const legacy = path.join(f.stateDir, "memory", "main.sqlite");
+  await fs.mkdir(path.dirname(legacy));
+  {
+    using db = new DatabaseSync(legacy);
+    db.exec("CREATE TABLE chunks (id INTEGER PRIMARY KEY); INSERT INTO chunks VALUES (1)");
+  }
+  const sidecars = ["-wal", "-shm", "-journal"].map((suffix) => `${legacy}${suffix}`);
+  f.resources.push(
+    { path: legacy, kind: "file" },
+    ...sidecars.map((sidecar) => ({ path: sidecar, kind: "file" as const })),
+  );
+  const first = await f.capture();
+  expect(first).toHaveLength(1);
+  const { ref } = await f.capturedFile(legacy, true);
+  const manifest = parseUpdateRecoveryBackupManifest(await fs.readFile(ref.manifestPath, "utf8"));
+  expect(manifest.roots).toContain(legacy);
+  expect(manifest.roots.filter((root) => sidecars.includes(root))).toEqual([]);
+  expect(await f.capture(), "an unchanged sidecar declaration reuses the baseline").toEqual(first);
+});
+
 it("rejects an ineligible retained capture before verifying its payloads", async () => {
   const f = await fixture();
   await f.capture();
@@ -175,6 +196,69 @@ it("rejects an ineligible retained capture before verifying its payloads", async
     verifyPayloads,
     "an ineligible capture must stream zero payload hashes",
   ).not.toHaveBeenCalled();
+});
+
+it("rejects a changed database before hashing retained payloads or imaging current databases", async () => {
+  const f = await fixture();
+  const file = path.join(f.plugin, "plugin.sqlite");
+  {
+    using db = new DatabaseSync(file);
+    db.exec(
+      "PRAGMA journal_mode=WAL; CREATE TABLE payload(value TEXT); INSERT INTO payload VALUES('retained')",
+    );
+  }
+  const originals = await f.capture();
+  expect(await f.capture(), "an unchanged WAL-mode database is still reused").toEqual(originals);
+  const verifyPayloads = vi.spyOn(backupReader, "withVerifiedUpdateRecoveryBackup");
+  const imageDatabases = vi.spyOn(discoveryWorker, "runUpdateStateInspectionWorker");
+  const expectNoComparison = (reason: string) => {
+    expect(verifyPayloads, `${reason}: zero payload hashes`).not.toHaveBeenCalled();
+    expect(imageDatabases, `${reason}: no database image`).not.toHaveBeenCalled();
+  };
+  {
+    // A Gateway writing between Doctor runs typically adds pages.
+    using db = new DatabaseSync(file);
+    db.exec("INSERT INTO payload VALUES(zeroblob(65536))");
+  }
+  expect(await f.reuse(), "grown database").toBeUndefined();
+  expectNoComparison("grown database");
+
+  const fresh = await f.capture();
+  expect(fresh).toHaveLength(2);
+  expect(fresh).toEqual(expect.arrayContaining(originals));
+  expect(await f.capture(), "the fresh capture is reusable while unchanged").toEqual(fresh);
+  const { payloadPath } = await f.capturedFile(file, true);
+  {
+    // A database at its steady size: rows change in place, as a lease renewal does.
+    using db = new DatabaseSync(file);
+    db.exec("UPDATE payload SET value = 'replaced' WHERE value = 'retained'");
+  }
+  expect((await fs.stat(file)).size).toBe((await fs.stat(payloadPath)).size);
+  verifyPayloads.mockClear();
+  imageDatabases.mockClear();
+  expect(await f.reuse(), "same-size change").toBeUndefined();
+  expectNoComparison("same-size page change");
+});
+
+it("leaves FULL auto-vacuum databases to the full comparison", async () => {
+  const f = await fixture();
+  const file = path.join(f.plugin, "plugin.sqlite");
+  {
+    // Journal normalization may rewrite pages here, so page equality proves nothing.
+    using db = new DatabaseSync(file);
+    db.exec(
+      "PRAGMA auto_vacuum=FULL; CREATE TABLE payload(value TEXT); INSERT INTO payload VALUES('retained')",
+    );
+  }
+  const originals = await f.capture();
+  expect(await f.capture(), "an unchanged FULL auto-vacuum database is reused").toEqual(originals);
+  {
+    using db = new DatabaseSync(file);
+    db.exec("UPDATE payload SET value = 'replaced'");
+  }
+  const verifyPayloads = vi.spyOn(backupReader, "withVerifiedUpdateRecoveryBackup");
+  expect(await f.reuse(), "same-size change").toBeUndefined();
+  expect(verifyPayloads, "only the full comparison decides").toHaveBeenCalled();
 });
 
 it("rediscovers files, declared paths, config includes, links, permissions, and new agent databases", async () => {
@@ -431,27 +515,4 @@ it("treats the verification entry bound as a cache miss and still creates a fres
   await f.capture();
   expect(await f.reuse()).toBeUndefined();
   expect(await f.capture()).toHaveLength(2);
-});
-
-it("captures declared SQLite sidecar roots through their database image and reuses it", async () => {
-  const f = await fixture();
-  // Mirrors memory-core's legacy index declarations: the database plus every sidecar suffix.
-  const legacy = path.join(f.stateDir, "memory", "main.sqlite");
-  await fs.mkdir(path.dirname(legacy));
-  {
-    using db = new DatabaseSync(legacy);
-    db.exec("CREATE TABLE chunks (id INTEGER PRIMARY KEY); INSERT INTO chunks VALUES (1)");
-  }
-  const sidecars = ["-wal", "-shm", "-journal"].map((suffix) => `${legacy}${suffix}`);
-  f.resources.push(
-    { path: legacy, kind: "file" },
-    ...sidecars.map((sidecar) => ({ path: sidecar, kind: "file" as const })),
-  );
-  const first = await f.capture();
-  expect(first).toHaveLength(1);
-  const { ref } = await f.capturedFile(legacy, true);
-  const manifest = parseUpdateRecoveryBackupManifest(await fs.readFile(ref.manifestPath, "utf8"));
-  expect(manifest.roots).toContain(legacy);
-  expect(manifest.roots.filter((root) => sidecars.includes(root))).toEqual([]);
-  expect(await f.capture(), "an unchanged sidecar declaration reuses the baseline").toEqual(first);
 });

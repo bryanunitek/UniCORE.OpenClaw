@@ -18,6 +18,7 @@ import {
   type SqliteDatabaseAdmissionLocation,
 } from "./sqlite-database-admission-record.js";
 import type { SqliteDatabaseCleanCloseSeals } from "./sqlite-database-admission-seal.js";
+import { createSqliteLifecycleAggregateError } from "./sqlite-lifecycle-errors.js";
 import {
   assertDatabaseFileIdentity,
   inspectDatabasePathIdentity,
@@ -35,12 +36,32 @@ export function resolveSqliteDatabaseFilePath(location: string): string {
   return uriFilename.startsWith("/") ? fileURLToPath(location) : decodeURIComponent(uriFilename);
 }
 
+function fileIdentity(file: BigIntStats, canonicalPath: string): DatabasePathIdentity {
+  return {
+    key: `file:${file.dev}:${file.ino}`,
+    canonicalPath,
+    birthtime: readDatabaseIdentityBirthtime(file),
+  };
+}
+
 /** Physical admission uses the existing host registry and its single restart-proof owner. */
 export function createSqliteDatabaseDescriptorOwner(
   seals: Pick<SqliteDatabaseCleanCloseSeals, "load" | "markLoaded" | "isLoaded">,
 ) {
-  /** The caller owns permission to create; ordinary turn preparation observes absence only. */
-  function prepareSqliteDatabaseAdmissionAsync(params: {
+  /** Private staging owners await this before dispatching any native consumer of the file.
+   * Sync public/offline callers retain their existing entry; they must not open this private token
+   * during its first preparation. This is not an asynchronous worker-message receiver.
+   */
+  function prepareOwnedSqliteDatabaseAdmission(params: {
+    location: string;
+    expectedIdentity: DatabaseFileIdentity;
+    assertCurrent: () => void;
+  }): Promise<void> {
+    const { expectedIdentity, ...request } = params;
+    return prepareDescriptor(request, expectedIdentity).then(() => {});
+  }
+
+  type Preparation = {
     location: string;
     assertCurrent: () => void;
     identity?: DatabasePathIdentity;
@@ -50,18 +71,41 @@ export function createSqliteDatabaseDescriptorOwner(
       authorize(canonicalPath: string): void | Promise<void>;
       retain(completion: Promise<void>): void;
     };
-  }): Promise<DatabasePathIdentity | undefined> {
-    const target = resolveAdmissionTarget(params.location, params.create !== undefined);
+  };
+
+  /** The caller owns permission to create; ordinary turn preparation observes absence only. */
+  function prepareDescriptor(
+    params: Preparation,
+    privateStaging?: DatabaseFileIdentity,
+  ): Promise<DatabasePathIdentity | undefined> {
+    const target = privateStaging
+      ? { filename: params.location, create: false }
+      : resolveAdmissionTarget(params.location, params.create !== undefined);
     if (!target) {
       return Promise.resolve(undefined);
     }
     const { filename, create } = target;
     let suppliedIdentity = params.identity;
     const prepare = async (): Promise<DatabasePathIdentity | undefined> => {
+      if (privateStaging && threadId !== 0) {
+        throw new Error("SQLite descriptor preparation belongs to the host");
+      }
       params.assertCurrent();
-      const observed = suppliedIdentity ?? (await inspectDatabasePathIdentity(filename));
-      suppliedIdentity = undefined;
-      params.assertCurrent();
+      let observed: DatabasePathIdentity | undefined;
+      if (privateStaging) {
+        const file = await fs.promises.stat(filename, { bigint: true });
+        assertDatabaseFileIdentity(file, privateStaging);
+        const canonical = await fs.promises.realpath(filename);
+        params.assertCurrent();
+        if (canonical !== filename) {
+          throw new Error("SQLite private staging location changed before admission");
+        }
+        observed = fileIdentity(file, canonical);
+      } else {
+        observed = suppliedIdentity ?? (await inspectDatabasePathIdentity(filename));
+        suppliedIdentity = undefined;
+        params.assertCurrent();
+      }
       if (!observed) {
         return undefined;
       }
@@ -104,91 +148,108 @@ export function createSqliteDatabaseDescriptorOwner(
           return observed;
         }
       }
-      let descriptor: number;
-      let opened: BigIntStats;
-      if (custody) {
-        descriptor = custody.descriptor;
-        opened = custody.file;
-      } else {
-        if (creator) {
-          await creator.authorize(observed.canonicalPath);
-        }
+      if (creator) {
+        await creator.authorize(observed.canonicalPath);
+      }
+      if (!custody && !privateStaging) {
         params.assertCurrent();
-        const accepted = creator ? createDeferredCore() : undefined;
-        if (accepted) {
-          creator?.retain(accepted.promise);
-        }
-        let acquired: number | undefined;
-        try {
-          acquired = await new Promise<number>((resolve, reject) => {
+      }
+      const accepted = creator ? createDeferredCore() : undefined;
+      if (accepted) {
+        creator?.retain(accepted.promise);
+      }
+      let acquired: number | undefined;
+      let rollbackDescriptor: number | undefined;
+      try {
+        const descriptor =
+          custody?.descriptor ??
+          (acquired = await new Promise<number>((resolve, reject) => {
             fs.open(filename, creator ? "wx" : "r", 0o644, (error, value) =>
               error ? reject(error) : resolve(value),
             );
-          });
-          descriptor = acquired;
-          opened = await new Promise<BigIntStats>((resolve, reject) => {
-            fs.fstat(descriptor, { bigint: true }, (error, value) =>
-              error ? reject(error) : resolve(value),
-            );
-          });
-          if (exists) {
-            assertDatabaseFileIdentity(opened, observed);
-          }
-          // Numeric fd custody outlives cancellation; this publishes no native admission.
-          state.registry.retainDescriptorCustody(descriptor, opened);
-          accepted?.resolve();
-        } catch (error) {
-          if (acquired === undefined) {
-            accepted?.resolve();
-            if (creator && hasErrnoCode(error, "EEXIST")) {
-              return prepare();
-            }
-          } else {
-            // An unknown returned fd keeps the existing no-close POSIX safety rule.
-            accepted?.reject(error);
-          }
-          throw error;
+          }));
+        const opened =
+          custody && !privateStaging
+            ? custody.file
+            : await new Promise<BigIntStats>((resolve, reject) => {
+                fs.fstat(descriptor, { bigint: true }, (error, value) =>
+                  error ? reject(error) : resolve(value),
+                );
+              });
+        if (exists) {
+          assertDatabaseFileIdentity(opened, observed);
         }
-      }
-      const physical = exists
-        ? observed
-        : {
-            key: `file:${opened.dev}:${opened.ino}`,
-            canonicalPath: observed.canonicalPath,
-            birthtime: readDatabaseIdentityBirthtime(opened),
-          };
-      let refusal: SqliteCleanCloseSealRefusal | undefined;
-      const seal = exists
-        ? await readSqliteCleanCloseSealAsync(observed.canonicalPath, opened, (reason) => {
-            refusal = reason;
-          })
-        : undefined;
-      const currentPath = await inspectDatabasePathIdentity(filename);
-      if (
-        !currentPath ||
-        currentPath.key !== physical.key ||
-        currentPath.birthtime !== physical.birthtime ||
-        currentPath.canonicalPath !== physical.canonicalPath
-      ) {
-        throw new Error("SQLite database changed identity during admission");
-      }
-      params.assertCurrent();
-      const current = state.registry.records.get(identity(opened));
-      const record =
-        current && !isRetired(current)
-          ? current
-          : state.registry.retainDescriptor(
-              physical.canonicalPath,
-              state.registry.descriptors.get(identity(opened))?.descriptor ?? descriptor,
-              opened,
+        if (privateStaging) {
+          // No native consumer can open this private token before publication.
+          rollbackDescriptor = acquired;
+        } else if (!custody) {
+          // Ordinary fd custody survives cancellation without publishing native admission.
+          state.registry.retainDescriptorCustody(observed.canonicalPath, descriptor, opened);
+          accepted?.resolve();
+        }
+        const physical = exists ? observed : fileIdentity(opened, observed.canonicalPath);
+        let refusal: SqliteCleanCloseSealRefusal | undefined;
+        const seal = exists
+          ? await readSqliteCleanCloseSealAsync(physical.canonicalPath, opened, (reason) => {
+              refusal = reason;
+            })
+          : undefined;
+        if (privateStaging) {
+          assertDatabaseFileIdentity(
+            await fs.promises.stat(filename, { bigint: true }),
+            privateStaging,
+          );
+        } else {
+          const currentPath = await inspectDatabasePathIdentity(filename);
+          if (
+            !currentPath ||
+            currentPath.key !== physical.key ||
+            currentPath.birthtime !== physical.birthtime ||
+            currentPath.canonicalPath !== physical.canonicalPath
+          ) {
+            throw new Error("SQLite database changed identity during admission");
+          }
+        }
+        params.assertCurrent();
+        const current = state.registry.records.get(identity(opened));
+        const record =
+          !privateStaging && current && !isRetired(current)
+            ? current
+            : state.registry.retainDescriptor(physical.canonicalPath, descriptor, opened);
+        rollbackDescriptor = undefined;
+        state.registry.observeLocation(filename, record.identity);
+        if (exists) {
+          seals.load(record, { seal, refusal });
+        } else {
+          seals.markLoaded(record);
+        }
+        return physical;
+      } catch (error) {
+        if (acquired === undefined) {
+          accepted?.resolve();
+          if (creator && hasErrnoCode(error, "EEXIST")) {
+            return prepare();
+          }
+        } else {
+          // An unverified returned fd may alias a live SQLite lock and must not close.
+          accepted?.reject(error);
+        }
+        if (rollbackDescriptor !== undefined) {
+          const descriptor = rollbackDescriptor;
+          try {
+            await new Promise<void>((resolve, reject) => {
+              fs.close(descriptor, (closeError) => (closeError ? reject(closeError) : resolve()));
+            });
+          } catch (cleanupError) {
+            throw createSqliteLifecycleAggregateError(
+              [error, cleanupError],
+              "SQLite preparation cleanup failed",
+              error,
             );
-      state.registry.observeLocation(filename, record.identity);
-      if (exists) {
-        seals.load(record, { seal, refusal });
-      } else {
-        seals.markLoaded(record);
+          }
+        }
+        throw error;
       }
-      return physical;
     };
     const prepared = state.descriptorPreparation.then(prepare);
     state.descriptorPreparation = prepared.then(
@@ -241,49 +302,6 @@ export function createSqliteDatabaseDescriptorOwner(
     return false;
   }
 
-  /** Identity descriptors stay open for the process: closing one can release SQLite's POSIX locks. */
-  function retainSqliteDatabaseAdmissionLocation(
-    location: string,
-    expectedIdentity?: DatabaseFileIdentity,
-    observedLocation?: SqliteDatabaseAdmissionLocation,
-  ): void {
-    if (
-      retainPreparedSqliteDatabaseAdmissionLocation(location, expectedIdentity, observedLocation)
-    ) {
-      return;
-    }
-    const observed = fs.statSync(location, { bigint: true });
-    if (!observed.isFile()) {
-      return;
-    }
-    const key = identity(observed);
-    const previous = state.registry.records.get(key);
-    if (previous && !isRetired(previous)) {
-      state.registry.observeLocation(location, key);
-      seals.load(previous);
-      return;
-    }
-    // A worker's unmanaged descriptors close on exit and can release sibling SQLite POSIX locks.
-    // Core workers borrow host custody through the existing exchange; raw workers keep native checks.
-    if (threadId !== 0) {
-      return;
-    }
-    const descriptor =
-      state.registry.descriptors.get(key)?.descriptor ?? fs.openSync(location, "r");
-    // Never close a source descriptor while another native connection may hold POSIX locks.
-    const opened = fs.fstatSync(descriptor, { bigint: true });
-    if (!opened.isFile() || identity(opened) !== key) {
-      throw new Error("SQLite database changed while retaining its admission identity");
-    }
-    const record = state.registry.retainDescriptor(
-      fs.realpathSync.native(location),
-      descriptor,
-      opened,
-    );
-    state.registry.observeLocation(location, record.identity);
-    seals.load(record);
-  }
-
   function pathAdmission(location: string, observedIdentity?: string): Admission | undefined {
     try {
       let retained = state.registry.forLocation(location);
@@ -311,8 +329,37 @@ export function createSqliteDatabaseDescriptorOwner(
         seals.load(retained);
         return retained;
       }
-      retainSqliteDatabaseAdmissionLocation(location);
-      return state.registry.forLocation(location);
+      const observed = fs.statSync(location, { bigint: true });
+      if (!observed.isFile()) {
+        return undefined;
+      }
+      const key = identity(observed);
+      const previous = state.registry.records.get(key);
+      if (previous && !isRetired(previous)) {
+        state.registry.observeLocation(location, key);
+        seals.load(previous);
+        return previous;
+      }
+      // A worker's unmanaged descriptors close on exit and can release sibling SQLite POSIX locks.
+      // Core workers borrow host custody through the existing exchange; raw workers keep native checks.
+      if (threadId !== 0) {
+        return undefined;
+      }
+      const descriptor =
+        state.registry.descriptors.get(key)?.descriptor ?? fs.openSync(location, "r");
+      // Never close a source descriptor while another native connection may hold POSIX locks.
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || identity(opened) !== key) {
+        throw new Error("SQLite database changed while retaining its admission identity");
+      }
+      const record = state.registry.retainDescriptor(
+        fs.realpathSync.native(location),
+        descriptor,
+        opened,
+      );
+      state.registry.observeLocation(location, record.identity);
+      seals.load(record);
+      return record;
     } catch (error) {
       if (hasErrnoCode(error, "ENOENT")) {
         return undefined;
@@ -408,8 +455,9 @@ export function createSqliteDatabaseDescriptorOwner(
   }
 
   return {
-    prepareSqliteDatabaseAdmissionAsync,
-    retainSqliteDatabaseAdmissionLocation,
+    prepareOwnedSqliteDatabaseAdmission,
+    prepareSqliteDatabaseAdmissionAsync: (params: Preparation) => prepareDescriptor(params),
+    retainPreparedSqliteDatabaseAdmissionLocation,
     prepareSqliteDatabaseAdmission,
     pathAdmission,
   };

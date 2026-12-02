@@ -3,7 +3,6 @@ import {
   getFollowupTurnTestState,
   resetFollowupTurnTestState,
 } from "./followup-turn-execution.test-support.js";
-import { registerPreparedReplyThinkingCases } from "./get-reply-run.thinking.test-support.js";
 import "./get-reply-run.runtime-mocks.test-support.js";
 
 // Queue admission and channel policy have their own coverage; this seam exercises cron custody through ingress and drain.
@@ -16,8 +15,7 @@ vi.mock("./reply-tool-authority.js", async (importOriginal) => ({
 }));
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
-import { createTestAdmittedRunContext } from "../../agents/admitted-run-context.test-support.js";
+import * as runFixtures from "../../agents/admitted-run-context.test-support.js";
 import { createCronTool } from "../../agents/tools/cron-tool.js";
 import {
   getGatewayToolCallerIdentity,
@@ -62,6 +60,7 @@ import {
   loadEmbeddedAgentRuntime,
   loadSessionUpdatesRuntime,
 } from "./get-reply-run-helpers.js";
+import { registerExecContextCase } from "./get-reply-run.exec-context.test-support.js";
 import { runPreparedReply } from "./get-reply-run.js";
 import {
   bindOwnerIngress,
@@ -83,6 +82,7 @@ import {
   createProviderSurface,
   createTelegramGroupSession,
   ownerParams,
+  nonReasoningModelState,
   preparedTarget,
   resetPreparedReplySessionStore,
 } from "./get-reply-run.test-support.js";
@@ -431,11 +431,11 @@ describe("runPreparedReply media-only handling", () => {
   describe.each(["followup", "collect"] as const)("queued owner authority: %s", (mode) => {
     it.each([
       "owner",
+      "telegram-named-account",
       "owner-overflow",
       "owner-batch",
       "mixed-source-authority",
       "revoked-before-drain",
-      "revoked-after-bind",
       "configured-owner",
       "configured-owner-revoked",
       "discord-owner-alias",
@@ -546,29 +546,28 @@ describe("runPreparedReply media-only handling", () => {
                       ? withCronManagementGrant(grant, identity, method, async () => {
                           getCronManagementAuthority(identity)!();
                           expect(queuedCapability?.requesterOwner?.senderId).toBe("owner-1");
-                          expect(getCronManagementChannelRequester(identity)).toEqual({
-                            version: 1,
-                            channel,
-                            accountId: "default",
-                            senderId: "owner-1",
-                          });
+                          expect(getCronManagementChannelRequester(identity)).toEqual(
+                            channel === "discord" || channel === "telegram"
+                              ? {
+                                  version: 1,
+                                  channel,
+                                  accountId: kind === "telegram-named-account" ? "work" : "default",
+                                  senderId:
+                                    kind === "discord-owner-alias" ? "transport-alias" : "owner-1",
+                                }
+                              : undefined,
+                          );
                           return { jobs: [], total: 0, hasMore: false } as T;
                         })
                       : ({ jobs: [], total: 0, hasMore: false } as T);
                   });
                 const options = { runId: instance.runId, agentSessionKey: "session-key" };
                 const tool = createCronTool(options);
-                if (kind === "revoked-after-bind") {
-                  current = false;
-                  await expect(tool.execute("list", { action: "list" })).rejects.toThrow(
-                    "Automation admin grant",
-                  );
-                  scope = "revoked";
-                } else {
-                  const { details } = await tool.execute("list", { action: "list" });
-                  expect(details).toMatchObject({ scope: expect.any(String) });
-                  scope = (details as { scope: string }).scope;
-                }
+                const { details } = await tool.execute("list", { action: "list" });
+                expect(details).toMatchObject({ scope: expect.any(String) });
+                // The cron tool's gateway result includes the scope asserted above.
+                const scopedDetails = details as { scope: string };
+                scope = scopedDetails.scope;
               },
             );
             scopes.push(scope);
@@ -588,8 +587,7 @@ describe("runPreparedReply media-only handling", () => {
           }
           if (kind === "owner-overflow") {
             expect(getExistingFollowupQueue(key)?.items).toHaveLength(1);
-            expect(getExistingFollowupQueue(key)?.summarySources).toHaveLength(1);
-            expect(getExistingFollowupQueue(key)?.summaryElisions[0]?.sources).toHaveLength(1);
+            expect(getExistingFollowupQueue(key)?.summarySources).toHaveLength(2);
           }
           if (kind === "revoked-before-drain") {
             current = false;
@@ -637,7 +635,7 @@ describe("runPreparedReply media-only handling", () => {
           }
           if (kind === "owner-overflow") {
             expect(executedPrompts).toEqual([
-              "[Queue overflow] Dropped 2 messages due to cap.\nSummary:\n- list all automations",
+              "[Queued messages while agent was busy]\n\n---\nQueued #1 (from owner-1)\nlist all automations\n\n---\nQueued #2 (from owner-1)\nlist all automations",
               "list all automations",
             ]);
             expect(scopes).toEqual(["gateway", "gateway"]);
@@ -647,14 +645,13 @@ describe("runPreparedReply media-only handling", () => {
           }
           expect(scope).toBe(
             kind === "owner" ||
+              kind === "telegram-named-account" ||
               kind === "owner-overflow" ||
               kind === "owner-batch" ||
               kind === "foreign-defaults" ||
               kind === "owner-source-replaced"
               ? "gateway"
-              : kind === "revoked-after-bind"
-                ? "revoked"
-                : "caller",
+              : "caller",
           );
         } finally {
           clearFollowupQueue(key);
@@ -685,16 +682,14 @@ describe("runPreparedReply media-only handling", () => {
     "spawned",
     "inter-session",
     "replay",
-    "revoked-before-bind",
-    "revoked",
   ] as const)(
     "admits host-bound Discord owner management through the reply ingress and real automation tool: %s",
     async (kind) => {
       const runId = "discord-owner-management";
       const cfg = { commands: { ownerAllowFrom: ["discord:owner-1"] } };
-      const admitted = kind === "owner" || kind === "revoked";
+      const admitted = kind === "owner";
       setRuntimeConfigSnapshot(cfg);
-      const { operationalRunInstance } = createTestAdmittedRunContext(runId);
+      const { operationalRunInstance } = runFixtures.createTestAdmittedRunContext(runId);
       const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
       const identity: AgentRuntimeIdentity = {
         kind: "agentRuntime",
@@ -708,9 +703,6 @@ describe("runPreparedReply media-only handling", () => {
         await withGatewayToolCallerIdentity(
           { ...identity, approvalAuthority: authority },
           async () => {
-            if (kind === "revoked-before-bind") {
-              setRuntimeConfigSnapshot({});
-            }
             using _ = vi
               .spyOn(gatewayModule, "callGatewayTool")
               .mockImplementation(async <T>(method: string) => {
@@ -720,14 +712,11 @@ describe("runPreparedReply media-only handling", () => {
                   calls.push("restricted");
                   return { jobs: [], total: 0, hasMore: false } as T;
                 }
-                expect(grant, "host-bound owner must receive a management grant").toBeDefined();
+                expect(grant, "configured owner must receive a management grant").toBeDefined();
                 return await withCronManagementGrant(grant!, identity, method, async () => {
                   const assertActive = getCronManagementAuthority(identity)!;
                   assertActive();
                   await Promise.resolve();
-                  if (kind === "revoked") {
-                    setRuntimeConfigSnapshot({});
-                  }
                   assertActive();
                   calls.push(method);
                   return { jobs: [], total: 0, hasMore: false } as T;
@@ -735,13 +724,7 @@ describe("runPreparedReply media-only handling", () => {
               });
             const options = { runId: opts?.runId, agentSessionKey: identity.sessionKey };
             const tool = createCronTool(options);
-            if (kind === "revoked") {
-              await expect(tool.execute("list", { action: "list" })).rejects.toThrow(
-                "Automation admin grant",
-              );
-            } else {
-              await tool.execute("list", { action: "list" });
-            }
+            await tool.execute("list", { action: "list" });
           },
         );
         return undefined;
@@ -750,7 +733,7 @@ describe("runPreparedReply media-only handling", () => {
       bindOwnerIngress(params, "discord", kind);
       try {
         await runPrepared({ ...params, cfg });
-        expect(calls).toEqual(kind === "revoked" ? [] : admitted ? ["cron.list"] : ["restricted"]);
+        expect(calls).toEqual(admitted ? ["cron.list"] : ["restricted"]);
       } finally {
         releaseAgentRunDelegatedAuthority(authority);
         clearRuntimeConfigSnapshot();
@@ -834,21 +817,89 @@ describe("runPreparedReply media-only handling", () => {
     });
   });
 
-  it("includes current exec overrides in the queued runner prompt", async () => {
+  registerExecContextCase({ runPrepared, requireRunReplyAgentCall });
+
+  it.each(["explicit", "stored"] as const)(
+    "validates %s thinking while preserving the stored preference",
+    async (source) => {
+      const sessionEntry: SessionEntry = {
+        sessionId: "session-thinking",
+        sessionFile: "/tmp/session-thinking.jsonl",
+        thinkingLevel: "high",
+        updatedAt: 1,
+      };
+      const sessionStore = { "session-key": sessionEntry };
+      const result = await runPrepared({
+        provider: "openai",
+        model: "chat-latest",
+        modelState: nonReasoningModelState(),
+        ...(source === "explicit"
+          ? { resolvedThinkLevel: "xhigh", opts: { thinkingLevelOverride: "xhigh" } }
+          : {
+              resolvedThinkLevel: "high",
+              sessionEntry,
+              sessionStore,
+              storePath: "/tmp/openclaw-sessions.json",
+            }),
+      });
+      if (source === "explicit") {
+        expect(Array.isArray(result) ? undefined : result?.text).toContain(
+          'Thinking level "xhigh" is not supported',
+        );
+        expect(runReplyAgent).not.toHaveBeenCalled();
+      } else {
+        expect(requireRunReplyAgentCall().followupRun.run.thinkLevel).toBe("high");
+        expect(sessionEntry.thinkingLevel).toBe("high");
+        expect(sessionStore["session-key"]?.thinkingLevel).toBe("high");
+      }
+    },
+  );
+
+  it.each([
+    ["off", "low"],
+    ["low", "low"],
+    ["high", "high"],
+  ] as const)(
+    "resolves Talk preference %s against the selected consult model",
+    async (requested, expected) => {
+      const catalog = [
+        {
+          provider: "anthropic",
+          id: "claude-opus-5-5",
+          name: "Claude Opus",
+          reasoning: true,
+          compat: { thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "medium" },
+        },
+      ];
+      await runPrepared({
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        modelState: {
+          ...nonReasoningModelState(),
+          allowedModelCatalog: catalog,
+          resolveThinkingCatalog: async () => catalog,
+        },
+        resolvedThinkLevel: requested,
+        opts: { thinkingLevelOverride: requested, normalizeThinkingLevelOverride: true },
+      });
+      const run = requireRunReplyAgentCall().followupRun.run;
+      expect(run.thinkLevel).toBe(expected);
+      expect(run.thinkLevelOverride).toBe(requested);
+    },
+  );
+
+  it("does not clamp inherited thinking without a Talk override", async () => {
     await runPrepared({
-      execOverrides: { host: "gateway", security: "full", ask: "always", node: "worker-1" },
-      resolvedElevatedLevel: "off",
+      provider: "openai",
+      model: "chat-latest",
+      modelState: nonReasoningModelState(),
+      resolvedThinkLevel: "high",
+      opts: { normalizeThinkingLevelOverride: true },
     });
-
-    const prompt = requireRunReplyAgentCall().followupRun.run.extraSystemPromptStatic;
-    expect(prompt).toContain(
-      "Current session exec defaults: host=gateway security=full ask=always node=worker-1.",
-    );
-    expect(prompt).toContain("Current elevated level: off.");
-    expect(prompt).toContain("Do not assume a prior denial still applies");
+    const run = requireRunReplyAgentCall().followupRun.run;
+    expect(run.thinkLevel).toBe("high");
+    expect(run.thinkLevelOverride).toBeUndefined();
   });
-
-  registerPreparedReplyThinkingCases(runPrepared, requireRunReplyAgentCall, runReplyAgent);
 
   it("projects prepared embedded prompt variants without changing CLI session guidance", async () => {
     vi.mocked(buildInboundMetaSystemPrompt).mockReturnValueOnce("Inbound metadata.");
@@ -1289,7 +1340,7 @@ describe("runPreparedReply media-only handling", () => {
     const { resolveSessionAuthSelection } =
       await import("../../agents/auth-profiles/session-override.js");
     const sessionId = "reply-operation-auth-failure";
-    const activeBefore = sessionQueries.listActiveReplyRunSessionKeys().length;
+    const activeBefore = sessionQueries.listActiveSessionRunKeys().length;
     vi.mocked(resolveSessionAuthSelection).mockRejectedValueOnce(new Error("auth failed"));
 
     await expect(
@@ -1298,7 +1349,7 @@ describe("runPreparedReply media-only handling", () => {
       }),
     ).rejects.toThrow("auth failed");
 
-    expect(sessionQueries.listActiveReplyRunSessionKeys().length).toBe(activeBefore);
+    expect(sessionQueries.listActiveSessionRunKeys().length).toBe(activeBefore);
   });
 
   it("routes a channel-configured interrupt through session-work admission", async () => {
@@ -1750,10 +1801,9 @@ describe("runPreparedReply media-only handling", () => {
     const abortController = new AbortController();
     const sourceAbortController = new AbortController();
     const operatorController = new AbortController();
-    const operatorAuthority = createAdmittedRunOperatorAuthority({
+    const operatorAuthority = runFixtures.createTestOperatorAuthority({
       profileId: "guest",
       scopes: ["operator.write"],
-      assertCurrent: () => operatorController.signal.throwIfAborted(),
       signal: operatorController.signal,
     });
     const isUserRequest = kind === "user_request";

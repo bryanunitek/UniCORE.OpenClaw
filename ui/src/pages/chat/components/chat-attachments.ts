@@ -13,8 +13,11 @@ import type { ChatAttachmentControlsProps } from "./chat-attachment-controls.typ
 import { currentAttachments } from "./chat-attachment-draft.ts";
 import { dataImageClipboardFile } from "./chat-attachment-image.ts";
 import { ChatAttachmentReadLifecycle, readChatAttachmentFile } from "./chat-attachment-reads.ts";
+import { encodeTextAsDataUrl } from "./chat-attachment-text.ts";
 
 registerChatComposerEnglish();
+
+const LARGE_PASTE_TEXT_THRESHOLD = 1000;
 
 function isFileDrag(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer?.types ?? []).includes("Files");
@@ -60,10 +63,14 @@ export function stagedAttachmentBytes(
   );
 }
 
-function chatAttachmentFromFile(file: File, dataUrl: string): ChatAttachment {
-  const attachment: ChatAttachment = {
+function chatAttachmentFromFile(
+  file: File,
+  dataUrl: string,
+  origin: ChatAttachment["origin"] = "file",
+): ChatAttachment {
+  const attachment = {
     id: generateAttachmentId(),
-    origin: "file",
+    origin,
     mimeType: file.type || "application/octet-stream",
     fileName: file.name || undefined,
     sizeBytes: file.size,
@@ -93,14 +100,14 @@ export function appendChatAttachmentFiles(
     return 0;
   }
   if (!uploadsEnabled(props.uploadConfig)) {
-    showToast({ message: uploadsDisabledMessage() });
+    showToast({ severity: "error", message: uploadsDisabledMessage() });
     return 0;
   }
   const unsupported = props.imagesOnly
     ? candidates.filter((file) => !file.type.startsWith("image/"))
     : [];
   if (unsupported.length) {
-    showToast({ message: t("chat.attachments.imagesOnly") });
+    showToast({ severity: "error", message: t("chat.attachments.imagesOnly") });
   }
   const reads = props.attachmentReads ?? new ChatAttachmentReadLifecycle(() => {});
   const stagedBytes = stagedAttachmentBytes(props);
@@ -169,7 +176,11 @@ function recoverDroppedTextPaste(e: ClipboardEvent, text: string) {
   }, 0);
 }
 
-export function handleChatAttachmentPaste(e: ClipboardEvent, props: ChatAttachmentControlsProps) {
+export function handleChatAttachmentPaste(
+  e: ClipboardEvent,
+  props: ChatAttachmentControlsProps,
+  options: { imagesOnly?: boolean } = {},
+) {
   if (!e.clipboardData || !props.onAttachmentsChange) {
     return;
   }
@@ -178,10 +189,9 @@ export function handleChatAttachmentPaste(e: ClipboardEvent, props: ChatAttachme
       (item) => item.kind === "file" || item.type.startsWith("image/"),
     );
     const text = e.clipboardData.getData("text/plain");
-    const hasInlineImage = /^data:image\//i.test(text.trim());
-    if (hasFiles || hasInlineImage) {
+    if (hasFiles || /^data:image\//i.test(text.trim())) {
       e.preventDefault();
-      showToast({ message: uploadsDisabledMessage() });
+      showToast({ severity: "error", message: uploadsDisabledMessage() });
       return;
     }
     // Large text remains ordinary native paste instead of becoming a file.
@@ -198,8 +208,20 @@ export function handleChatAttachmentPaste(e: ClipboardEvent, props: ChatAttachme
     imageFiles.push(pasted.file);
   }
   if (imageFiles.length === 0) {
-    // Clipboard text remains user input, including dropped native paste recovery.
-    recoverDroppedTextPaste(e, text ?? "");
+    if (
+      options.imagesOnly ||
+      !text ||
+      text.length <= LARGE_PASTE_TEXT_THRESHOLD ||
+      !(props.getDraft?.() ?? props.draft ?? "")
+    ) {
+      recoverDroppedTextPaste(e, text ?? "");
+      return;
+    }
+    // The card is composer presentation sent as message text, so upload limits do not apply.
+    e.preventDefault();
+    const file = new File([text], `pasted-text-${Date.now()}.txt`, { type: "text/plain" });
+    const attachment = chatAttachmentFromFile(file, encodeTextAsDataUrl(text), "paste");
+    props.onAttachmentsChange([...currentAttachments(props), attachment]);
     return;
   }
   e.preventDefault();

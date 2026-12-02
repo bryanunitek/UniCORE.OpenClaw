@@ -194,11 +194,13 @@ export function resolveSessionCatalogProfiles(
   const profileId = sessionEntry?.authProfileOverride?.trim();
   const runtime = sessionEntry?.agentRuntimeOverride?.trim();
   const provider =
-    sessionEntry?.providerOverride ??
+    (sessionEntry?.modelOverrideSource === "default"
+      ? undefined
+      : sessionEntry?.providerOverride) ??
     (runtime
       ? resolveSessionModelRef(config, sessionEntry, agentId, {
           allowPluginNormalization: false,
-        }).provider
+        })?.provider
       : undefined);
   const context = {
     ...(provider ? { profileProvider: provider } : {}),
@@ -309,7 +311,7 @@ export function projectSessionModelCatalog(
       (!model.agentRuntime || model.agentRuntime.id === "openclaw") &&
       configuredWorkerModels.has(identityKey(model));
     const renderedSelection =
-      model.provider === renderedModel.provider && model.id === renderedModel.model;
+      model.provider === renderedModel?.provider && model.id === renderedModel.model;
     if (!configuredWorkerModel && ((!nativeAuth && !ambientWorkerModel) || !renderedSelection)) {
       return model;
     }

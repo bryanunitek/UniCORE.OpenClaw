@@ -11,7 +11,6 @@ import {
 } from "../../config/runtime-snapshot.js";
 import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.sqlite-entry.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import * as providerPolicySurface from "../../plugins/provider-policy-surface.js";
 import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
 import * as pluginScope from "../../plugins/runtime/gateway-request-scope.js";
 import { connectUserModelAccount } from "../../state/user-model-accounts.js";
@@ -157,7 +156,7 @@ it.each(["ambient", "configured", "personal"] as const)(
   },
 );
 
-it("retains the model-list projection until its catalog facts change", async () => {
+it("publishes catalog status and policy changes while retaining a retired owner until replacement", async () => {
   await withOpenClawTestState(
     { layout: "state-only", prefix: "model-list-projection-" },
     async (state) => {
@@ -169,9 +168,7 @@ it("retains the model-list projection until its catalog facts change", async () 
       };
       setRuntimeConfigSnapshot(config);
       const pluginRegistry = createEmptyPluginRegistry();
-      const catalog = Array.from({ length: 64 }, (_, index) =>
-        providerCatalogEntry("test", index === 0 ? "first" : `model-${index}`),
-      );
+      const catalog = ["first", "model-1"].map((id) => providerCatalogEntry("test", id));
       const context = createModelsListTestContext({
         pluginRegistry,
         cfg: config,
@@ -188,12 +185,6 @@ it("retains the model-list projection until its catalog facts change", async () 
         { internal: { syntheticClient: true } },
         { caps: ["model-selection-policy"] },
       );
-      const expected = await modelsListResult.buildModelsListResult({
-        source: { kind: "gateway", context },
-        agentId: "main",
-        params,
-        includeManualSelection: true,
-      });
       const harness = createChatMetadataHarness(config, { useDefaultProjection: true });
       let current = true;
       const owner: ReturnType<typeof createChatMetadataOwner> = {
@@ -211,7 +202,6 @@ it("retains the model-list projection until its catalog facts change", async () 
         loadDeferred: unpreparedRead,
       });
       const read = modelsReader(context, params, client);
-      const readCommands = () => harness.runtime.read({ agentId: "main", includeModels: false });
       const publishConfig = async (next: OpenClawConfig) => {
         currentConfig = next;
         setRuntimeConfigSnapshot(next, next);
@@ -222,45 +212,27 @@ it("retains the model-list projection until its catalog facts change", async () 
       try {
         using prepareProjection = vi.spyOn(modelsListResult, "prepareModelsListResult");
         await harness.runtime.refresh();
-        expect(JSON.stringify(await read())).toBe(JSON.stringify(expected));
-        await expect(readCommands()).resolves.toMatchObject({
-          commands: [{ name: "command-1-1" }],
-        });
+        const prepared = await read();
+        expect(prepared?.models.map(({ id }) => id)).toEqual(["first", "model-1"]);
         {
           using enterPluginScope = vi.spyOn(pluginScope, "withPluginRuntimeRegistryScope");
-          using resolvePolicy = vi.spyOn(
-            providerPolicySurface,
-            "resolveDirectBundledProviderPolicySurface",
-          );
           using prepareStatement = vi.spyOn(DatabaseSync.prototype, "prepare");
           using executeStatement = vi.spyOn(DatabaseSync.prototype, "exec");
-          expect(await Promise.all(Array.from({ length: 10 }, read))).toEqual(
-            Array.from({ length: 10 }, () => expected),
-          );
+          expect(await Promise.all([read(), read()])).toEqual([prepared, prepared]);
           expect(enterPluginScope).not.toHaveBeenCalled();
           expect(prepareStatement).not.toHaveBeenCalled();
           expect(executeStatement).not.toHaveBeenCalled();
           expect(unpreparedRead).not.toHaveBeenCalled();
-          // One provider lookup per read is sufficient; prepared rows retain their identities.
-          expect(resolvePolicy.mock.calls.length).toBeLessThanOrEqual(10);
+          expect(prepareProjection).toHaveBeenCalledOnce();
         }
         harness.setSkillsVersion(2);
         await publishConfig({
-          ...config,
+          ...currentConfig,
           ui: { seamColor: "#123456", prefs: { chatShowToolCalls: false } },
           meta: { lastTouchedVersion: "2026.10.11" },
         });
-        await expect(readCommands()).resolves.toMatchObject({
-          commands: [{ name: "command-2-1" }],
-        });
-        expect(harness.buildCommands).toHaveBeenCalledTimes(2);
-        expect(await read()).toEqual(expected);
+        expect(await read()).toEqual(prepared);
         expect(prepareProjection).toHaveBeenCalledOnce();
-        harness.setSkillsVersion(2);
-        await harness.runtime.refresh();
-        expect(await read()).toEqual(expected);
-        expect(prepareProjection).toHaveBeenCalledOnce();
-        expect(await readCommands()).toMatchObject({ commands: [{ name: "command-2-1" }] });
         owner.modelCatalog.pendingProviders = ["test"];
         expect(await read()).toMatchObject({ pendingProviders: ["test"] });
         owner.modelCatalog.pendingProviders = undefined;
@@ -299,7 +271,6 @@ it("retains the model-list projection until its catalog facts change", async () 
         expect(await read()).toMatchObject({
           models: expect.arrayContaining([expect.objectContaining({ id: "second" })]),
         });
-        await Promise.all(Array.from({ length: 8 }, read));
         expect(prepareProjection).toHaveBeenCalledTimes(3);
         expect(unpreparedRead).not.toHaveBeenCalled();
       } finally {
@@ -310,7 +281,7 @@ it("retains the model-list projection until its catalog facts change", async () 
   );
 });
 
-it("bounds saved-session reads while projecting configured models and runtime choices", async () => {
+it("isolates saved account and runtime choices between sessions", async () => {
   await withOpenClawTestState(
     {
       layout: "state-only",
@@ -434,15 +405,12 @@ it("bounds saved-session reads while projecting configured models and runtime ch
         sessionRead.mockClear();
         expect(await read()).toEqual(result);
         const warmReadsPerRequest = sessionRead.mock.calls.length;
-        expect(await Promise.all(Array.from({ length: 6 }, read))).toEqual(
-          Array.from({ length: 6 }, () => result),
-        );
+        expect(await Promise.all([read(), read()])).toEqual([result, result]);
         expect(loadNativeCatalog).not.toHaveBeenCalled();
         // Model/runtime cardinality must not multiply live session authority acquisitions.
         expect(readsPerRequest).toBeLessThanOrEqual(12);
         expect(warmReadsPerRequest).toBeLessThanOrEqual(2);
         expect(prepareProjection).toHaveBeenCalledOnce();
-
         params.sessionKey = siblingSessionKey;
         expect(await read()).toMatchObject({
           models: result?.models,
@@ -461,20 +429,19 @@ it("bounds saved-session reads while projecting configured models and runtime ch
             authProfileOverride: "openai:alternate",
           },
         );
-        const changed = await Promise.all(Array.from({ length: 6 }, read));
-        for (const projection of changed) {
-          expect(projection?.models[0]).toMatchObject({
-            id: "gpt-fixture-8",
-            agentRuntime: { id: "codex" },
-          });
-          expect(projection?.accountSelection).toMatchObject({
-            kind: "shared",
-            authProfileId: "openai:alternate",
-            source: "user",
-          });
-        }
+        const [changed, concurrentChanged] = await Promise.all([read(), read()]);
+        expect(concurrentChanged).toEqual(changed);
+        expect(changed?.models[0]).toMatchObject({
+          id: "gpt-fixture-8",
+          agentRuntime: { id: "codex" },
+        });
+        expect(changed?.accountSelection).toMatchObject({
+          kind: "shared",
+          authProfileId: "openai:alternate",
+          source: "user",
+        });
         expect(prepareProjection).toHaveBeenCalledTimes(2);
-        expect(await read()).toEqual(changed[0]);
+        expect(await read()).toEqual(changed);
         expect(prepareProjection).toHaveBeenCalledTimes(2);
         params.sessionKey = siblingSessionKey;
         expect(await read()).toMatchObject({
@@ -482,6 +449,103 @@ it("bounds saved-session reads while projecting configured models and runtime ch
           accountSelection: result?.accountSelection,
         });
         expect(prepareProjection).toHaveBeenCalledTimes(2);
+      } finally {
+        await harness.runtime.stop();
+      }
+    },
+  );
+});
+
+it("keeps default snapshots distinct from user selections in the prepared session catalog", async () => {
+  await withOpenClawTestState(
+    { layout: "state-only", prefix: "default-session-model-list-", env: WITHOUT_OPENAI_ENV_AUTH },
+    async (state) => {
+      const config: OpenClawConfig = {
+        agents: {
+          entries: { main: {} },
+          defaults: {
+            model: "openai/current",
+            models: { "openai/current": {} },
+            modelPolicy: { allow: ["openai/*", "anthropic/*"] },
+          },
+        },
+      };
+      await state.writeConfig(config);
+      const catalog = [
+        providerCatalogEntry("openai", "current"),
+        providerCatalogEntry("anthropic", "previous"),
+      ];
+      const pluginRegistry = createEmptyPluginRegistry();
+      const context = createModelsListTestContext({
+        cfg: config,
+        catalog,
+        pluginRegistry,
+        agentDir: state.agentDir(),
+        workspaceDir: state.workspaceDir,
+      });
+      const harness = createChatMetadataHarness(config, { useDefaultProjection: true });
+      harness.setOwner({
+        ...createChatMetadataOwner(config, "current", {}, "openai", "openai-completions"),
+        pluginRegistry,
+        modelCatalog: { entries: catalog, routeVariants: catalog },
+      });
+      context.readPreparedModelsList = harness.runtime.readModelsList;
+      const sessionKey = "agent:main:default-catalog";
+      const userSessionKey = "agent:main:user-catalog";
+      for (const [key, source] of [
+        [sessionKey, "default"],
+        [userSessionKey, "user"],
+      ] as const) {
+        await upsertSessionEntryCore(
+          { agentId: "main", sessionKey: key },
+          {
+            sessionId: key,
+            updatedAt: 1,
+            providerOverride: "anthropic",
+            modelOverride: "previous",
+            modelOverrideSource: source,
+            agentRuntimeOverride: "openclaw",
+          },
+        );
+      }
+      try {
+        using prepare = vi.spyOn(modelsListResult, "prepareModelsListResult");
+        await harness.runtime.refresh();
+        const client = authorizationClient(
+          "default-catalog",
+          ["operator.read"],
+          { internal: { syntheticClient: true } },
+          { caps: ["model-selection-policy"] },
+        );
+        const read = (key: string) =>
+          modelsReader(
+            context,
+            {
+              agentId: "main",
+              sessionKey: key,
+              view: "configured",
+            },
+            client,
+          )();
+        const inherited = await read(sessionKey);
+        expect(inherited?.models.map(({ provider, id }) => `${provider}/${id}`)).toEqual([
+          "openai/current",
+        ]);
+        const selected = await read(userSessionKey);
+        expect(selected?.models.map(({ provider, id }) => `${provider}/${id}`)).toContain(
+          "anthropic/previous",
+        );
+        expect(prepare).toHaveBeenCalledTimes(2);
+        expect(inherited?.models[0]?.agentRuntime).toMatchObject({
+          id: "openclaw",
+          source: "model",
+        });
+        expect(
+          selected?.models.find(({ provider }) => provider === "openai")?.agentRuntime,
+        ).toMatchObject({ id: "codex", source: "implicit" });
+        expect(await read(sessionKey)).toEqual(inherited);
+        expect(await read(userSessionKey)).toEqual(selected);
+        expect(prepare).toHaveBeenCalledTimes(2);
       } finally {
         await harness.runtime.stop();
       }

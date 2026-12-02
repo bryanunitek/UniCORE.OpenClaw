@@ -2,8 +2,19 @@
 // state, cleanup, remote references, and direct model-backed image calls.
 import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MediaUnderstandingOutput } from "../../packages/media-understanding-common/src/types.js";
 import type { OpenClawConfig } from "../config/types.js";
+import type { ImageCompressionModelPolicy } from "../media/web-media.js";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import {
+  captureActivePluginRegistrySnapshot,
+  restoreActivePluginRegistrySnapshot,
+  setActivePluginRegistry,
+} from "../plugins/runtime.js";
+import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
+import type { MediaUnderstandingProvider } from "./provider-types.js";
+import {
+  createAudioInputBudgetReader,
   describeVideoFile,
   describeImageFile,
   describeImageFileWithModel,
@@ -13,11 +24,7 @@ import {
   transcribeAudioFile,
   resolveAudioInputBudget,
 } from "./runtime.js";
-import type {
-  MediaAttachment,
-  MediaUnderstandingOutput,
-  MediaUnderstandingProvider,
-} from "./types.js";
+import type { MediaAttachment } from "./types.js";
 
 const mocks = vi.hoisted(() => {
   const cleanup = vi.fn(async () => {});
@@ -38,12 +45,8 @@ const mocks = vi.hoisted(() => {
       async () => ({ text: "generic image ok", model: "vision" }),
     ),
     convertHeicToJpeg: vi.fn(async () => Buffer.from("jpeg-normalized")),
-    optimizeImageDescriptionInput: vi.fn(
-      async (params: { buffer: Buffer; fileName?: string; mime?: string }) => ({
-        buffer: Buffer.concat([Buffer.from("optimized:"), params.buffer]),
-        fileName: params.fileName,
-        mime: params.mime,
-      }),
+    resolveImageCompressionModelPolicy: vi.fn(
+      async (): Promise<ImageCompressionModelPolicy> => ({}),
     ),
     runCapability: vi.fn(),
     cleanup,
@@ -68,15 +71,16 @@ vi.mock("./image-runtime.js", () => ({
   describeImageWithModel: mocks.describeImageWithModel,
 }));
 
-vi.mock("../media/media-services.js", () => ({
-  convertHeicToJpeg: mocks.convertHeicToJpeg,
+// mock-isolation: Keep image-model policy deterministic without provider runtime bootstrap.
+vi.mock("../agents/image-compression-policy.js", () => ({
+  resolveImageCompressionModelPolicy: mocks.resolveImageCompressionModelPolicy,
 }));
 
-vi.mock("./image-input-normalize.js", async () => {
-  const actual = await vi.importActual<typeof import("./image-input-normalize.js")>(
-    "./image-input-normalize.js",
+vi.mock("../media/media-services.js", async () => {
+  const actual = await vi.importActual<typeof import("../media/media-services.js")>(
+    "../media/media-services.js",
   );
-  return { ...actual, optimizeImageDescriptionInput: mocks.optimizeImageDescriptionInput };
+  return { ...actual, convertHeicToJpeg: mocks.convertHeicToJpeg };
 });
 
 function requireRunCapabilityRequest(): unknown {
@@ -113,14 +117,7 @@ describe("media-understanding runtime", () => {
     mocks.describeImageWithModel.mockResolvedValue({ text: "generic image ok", model: "vision" });
     mocks.convertHeicToJpeg.mockReset();
     mocks.convertHeicToJpeg.mockResolvedValue(Buffer.from("jpeg-normalized"));
-    mocks.optimizeImageDescriptionInput.mockClear();
-    mocks.optimizeImageDescriptionInput.mockImplementation(
-      async (params: { buffer: Buffer; fileName?: string; mime?: string }) => ({
-        buffer: Buffer.concat([Buffer.from("optimized:"), params.buffer]),
-        fileName: params.fileName,
-        mime: params.mime,
-      }),
-    );
+    mocks.resolveImageCompressionModelPolicy.mockReset().mockResolvedValue({});
     mocks.runCapability.mockReset();
     mocks.cleanup.mockReset();
     mocks.cleanup.mockResolvedValue(undefined);
@@ -143,15 +140,7 @@ describe("media-understanding runtime", () => {
         capability: "image",
         filePath: "/tmp/sample.jpg",
         mime: "image/jpeg",
-        cfg: {
-          tools: {
-            media: {
-              image: {
-                enabled: false,
-              },
-            },
-          },
-        } as OpenClawConfig,
+        cfg: { tools: { media: { image: { enabled: false } } } } as OpenClawConfig,
         agentDir: "/tmp/agent",
       }),
     ).resolves.toEqual({
@@ -228,34 +217,29 @@ describe("media-understanding runtime", () => {
     });
   });
 
-  it("passes workspaceDir through audio and video file helpers", async () => {
-    for (const [capability, filePath, mime, runFile] of [
-      ["video", "/tmp/sample.mp4", "video/mp4", describeVideoFile],
-      ["audio", "/tmp/sample.ogg", "audio/ogg", transcribeAudioFile],
-    ] as const) {
-      if (capability === "audio") {
-        mocks.runCapability.mockReset();
-      }
-      mocks.runCapability.mockResolvedValue({
-        outputs: [],
-        decision: { capability, outcome: "skipped", attachments: [] },
-      });
-      mocks.normalizeMediaAttachments.mockReturnValue([{ index: 0, path: filePath, mime }]);
+  it.each([
+    ["video", "/tmp/sample.mp4", "video/mp4", describeVideoFile],
+    ["audio", "/tmp/sample.ogg", "audio/ogg", transcribeAudioFile],
+  ] as const)("passes %s workspaceDir", async (capability, filePath, mime, runFile) => {
+    mocks.runCapability.mockResolvedValue({
+      outputs: [],
+      decision: { capability, outcome: "skipped", attachments: [] },
+    });
+    mocks.normalizeMediaAttachments.mockReturnValue([{ index: 0, path: filePath, mime }]);
 
-      await runFile({
-        filePath,
-        mime,
-        cfg: {} as OpenClawConfig,
-        agentDir: "/tmp/agent",
-        workspaceDir: "/tmp/workspace",
-      });
+    await runFile({
+      filePath,
+      mime,
+      cfg: {} as OpenClawConfig,
+      agentDir: "/tmp/agent",
+      workspaceDir: "/tmp/workspace",
+    });
 
-      expect(requireRunCapabilityRequest()).toMatchObject({
-        capability,
-        agentDir: "/tmp/agent",
-        workspaceDir: "/tmp/workspace",
-      });
-    }
+    expect(requireRunCapabilityRequest()).toMatchObject({
+      capability,
+      agentDir: "/tmp/agent",
+      workspaceDir: "/tmp/workspace",
+    });
   });
 
   it("passes per-request image prompts into media understanding config", async () => {
@@ -349,7 +333,7 @@ describe("media-understanding runtime", () => {
       expect(mocks.convertHeicToJpeg).toHaveBeenCalledWith(testCase.bytes);
       expect(mocks.describeImageWithModel).toHaveBeenCalledWith(
         expect.objectContaining({
-          buffer: Buffer.from("optimized:jpeg-normalized"),
+          buffer: Buffer.from("jpeg-normalized"),
           fileName: "sample.bin",
           mime: "image/jpeg",
           agentId: "worker",
@@ -359,7 +343,7 @@ describe("media-understanding runtime", () => {
     },
   );
 
-  it("fetches remote explicit image descriptions through the media attachment cache", async () => {
+  it("enforces the selected model byte cap after preparing a remote image", async () => {
     mocks.normalizeMediaAttachments.mockReturnValue([
       { index: 0, url: "https://httpbin.org/image/png", mime: "image/png" },
     ]);
@@ -372,6 +356,7 @@ describe("media-understanding runtime", () => {
       mime: "image/png",
       size: 10,
     });
+    mocks.resolveImageCompressionModelPolicy.mockResolvedValueOnce({ maxBytes: 8 });
 
     await expect(
       describeImageFileWithModel({
@@ -379,7 +364,7 @@ describe("media-understanding runtime", () => {
         filePath: "https://httpbin.org/image/png",
         timeoutMs: 45_000,
       }),
-    ).resolves.toEqual({ text: "generic image ok", model: "vision" });
+    ).rejects.toMatchObject({ name: "ImageOptimizationLimitError", maxBytes: 8 });
 
     expect(mocks.normalizeMediaAttachments).toHaveBeenCalledWith({
       media: [{ url: "https://httpbin.org/image/png", contentType: "image/*" }],
@@ -393,15 +378,7 @@ describe("media-understanding runtime", () => {
       maxBytes: 10 * 1024 * 1024,
       timeoutMs: 45_000,
     });
-    expect(mocks.describeImageWithModel).toHaveBeenCalledWith(
-      expect.objectContaining({
-        buffer: Buffer.from("optimized:remote-png"),
-        fileName: "png",
-        mime: "image/png",
-        provider: "zai",
-        model: "glm-4.6v",
-      }),
-    );
+    expect(mocks.describeImageWithModel).not.toHaveBeenCalled();
     expect(mocks.cleanup).toHaveBeenCalledOnce();
   });
 
@@ -589,6 +566,33 @@ describe("media-understanding audio input budget", () => {
       expect(mocks.runCapability).not.toHaveBeenCalled();
     },
   );
+
+  it("refreshes inferred upload limits when the active or request-scoped provider registry changes", () => {
+    const cfg: OpenClawConfig = {
+      tools: {
+        media: { audio: { maxBytes: 4096 }, models: [{ provider: "example", maxBytes: 8192 }] },
+      },
+    };
+    const previous = captureActivePluginRegistrySnapshot();
+    try {
+      mocks.buildProviderRegistry.mockReturnValue(new Map());
+      const readBudget = createAudioInputBudgetReader(() => cfg);
+      expect(readBudget()).toEqual({ enabled: true, maxBytes: 4096 });
+      const audioProvider = new Map([["example", { capabilities: ["audio"] }]]);
+      mocks.buildProviderRegistry.mockReturnValue(audioProvider);
+      setActivePluginRegistry(createEmptyPluginRegistry());
+      expect(readBudget()).toEqual({ enabled: true, maxBytes: 8192 });
+      mocks.buildProviderRegistry.mockReturnValue(new Map());
+      withPluginRuntimeGatewayRequestScope(
+        { pluginRegistry: createEmptyPluginRegistry(), isWebchatConnect: () => false },
+        () => expect(readBudget()).toEqual({ enabled: true, maxBytes: 4096 }),
+      );
+      mocks.buildProviderRegistry.mockReturnValue(audioProvider);
+      expect(readBudget()).toEqual({ enabled: true, maxBytes: 8192 });
+    } finally {
+      restoreActivePluginRegistrySnapshot(previous);
+    }
+  });
 
   it("does not load providers to prepare disabled audio input", async () => {
     await expect(

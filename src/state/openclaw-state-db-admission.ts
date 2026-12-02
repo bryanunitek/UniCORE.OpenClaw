@@ -1,5 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { getPostgresPhysicalFacts } from "../infra/database-engine/physical-facts.js";
+import {
+  requireNativeDatabaseFile,
+  getPostgresPhysicalFacts,
+} from "../infra/database-engine/physical-facts.js";
 import type { EngineConnection } from "../infra/sql-connection.js";
 import { isPostgresSqlConnection } from "../infra/sql-connection.js";
 import {
@@ -32,7 +35,11 @@ export function isStateSchemaVersionAtLeast(database: EngineConnection, version:
   );
 }
 
-export type StateSchemaVersionFacts = { userVersion: number; contentVersion: number };
+export type StateSchemaVersionFacts = {
+  userVersion: number;
+  contentVersion: number;
+  minReader?: number;
+};
 
 const versionKey: SqliteDatabaseAdmissionKey<StateSchemaVersionFacts> = {
   name: "state.schema-version",
@@ -45,9 +52,16 @@ const versionKey: SqliteDatabaseAdmissionKey<StateSchemaVersionFacts> = {
       "userVersion" in value &&
       typeof value.userVersion === "number" &&
       "contentVersion" in value &&
-      typeof value.contentVersion === "number"
+      typeof value.contentVersion === "number" &&
+      (!("minReader" in value) || typeof value.minReader === "number")
     ) {
-      return { userVersion: value.userVersion, contentVersion: value.contentVersion };
+      return {
+        userVersion: value.userVersion,
+        contentVersion: value.contentVersion,
+        ...("minReader" in value && typeof value.minReader === "number"
+          ? { minReader: value.minReader }
+          : {}),
+      };
     }
     return undefined;
   },
@@ -250,4 +264,15 @@ export function publishStateRuntimeSchemaAdmission(
   startupReady: boolean,
 ): void {
   runtimeAdmission.publish(database, { startupReady });
+}
+
+export function readPublishedStateSchemaVersion(database: EngineConnection): number {
+  const admitted = getStateSchemaVersionAdmission(database);
+  if (admitted) {
+    return admitted.userVersion;
+  }
+  if (isPostgresSqlConnection(database)) {
+    requireNativeDatabaseFile("postgres", "repair");
+  }
+  return readSqliteUserVersion(database);
 }

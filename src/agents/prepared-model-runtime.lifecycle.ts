@@ -1,9 +1,10 @@
 /** Process close owns every admitted model runtime and native catalog worker. */
 import { createDeferredCore } from "../shared/deferred.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
-import type {
-  PreparedModelRuntimeOwner,
-  PreparedModelRuntimeReplacement,
+import {
+  PREPARED_MODEL_RUNTIME_LIFETIMES_KEY,
+  type PreparedModelRuntimeOwner,
+  type PreparedModelRuntimeReplacement,
 } from "./prepared-model-runtime.types.js";
 
 export class PreparedModelRuntimeClosedError extends Error {
@@ -19,20 +20,6 @@ export function capturePreparedModelRuntimeGeneration(
   return (owner.generationRetirement ??= new AbortController()).signal;
 }
 
-// Catalog callbacks retain this guard. Capture only its generation, not the batch's
-// previous catalog, candidates or transient publication callbacks.
-export function createPreparedModelRuntimeGenerationGuard(
-  owner: PreparedModelRuntimeOwner,
-  generation: number,
-  key: string,
-  owners: Map<string, PreparedModelRuntimeOwner>,
-  isOwnerRegistered?: (key: string, owner: PreparedModelRuntimeOwner) => boolean,
-): () => boolean {
-  return () =>
-    owner.generation === generation &&
-    (isOwnerRegistered?.(key, owner) ?? owners.get(key) === owner);
-}
-
 export function retirePreparedModelRuntimeGeneration(
   owner: Pick<PreparedModelRuntimeOwner, "generationRetirement">,
 ): void {
@@ -45,6 +32,29 @@ export function retirePreparedModelRuntimeGeneration(
   }
 }
 
+// A remote catalog commit may replace rows without revoking the request's authority.
+// Key by the captured generation predicate, which catalog projections preserve.
+const catalogReplacements = new WeakMap<() => boolean, () => boolean>();
+
+export function recordPreparedModelCatalogReplacement(
+  previous: { isCurrent: () => boolean },
+  replacement: { isCurrent: () => boolean },
+): void {
+  catalogReplacements.set(previous.isCurrent, replacement.isCurrent);
+}
+
+export function hasCurrentPreparedModelCatalogReplacement(
+  owner: { isCurrent: () => boolean },
+  expected?: { isCurrent: () => boolean },
+): boolean {
+  const replacement = catalogReplacements.get(owner.isCurrent);
+  return (
+    !owner.isCurrent() &&
+    (!expected || expected.isCurrent === replacement) &&
+    replacement?.() === true
+  );
+}
+
 type ModelRuntimeClose = (error: Error) => Promise<void>;
 class ProcessModelRuntimeLifetimes {
   readonly closeCallbacks = new Set<ModelRuntimeClose>();
@@ -54,7 +64,7 @@ class ProcessModelRuntimeLifetimes {
 }
 
 const lifetimes = resolveGlobalSingleton(
-  Symbol.for("openclaw.preparedModelRuntimeLifetimes"),
+  PREPARED_MODEL_RUNTIME_LIFETIMES_KEY,
   () => new ProcessModelRuntimeLifetimes(),
   () => closePreparedModelRuntimeSnapshots(),
 );

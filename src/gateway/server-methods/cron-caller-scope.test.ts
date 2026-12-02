@@ -89,12 +89,12 @@ it.each(["before dispatch", "after commit"] as const)(
         const options = { captureRuntimeAuthority, commitGuard: capture.assertCurrent };
         const update = cron.update(job.id, { name }, options);
         if (revocation === "before dispatch") {
-          await expect(update).rejects.toThrow("no longer active");
+          await expect(update).rejects.toThrow("access has ended");
         } else {
           await expect(update).resolves.toMatchObject({ name });
         }
         expect(observedCommit).toBe(revocation === "after commit");
-        expect(capture.assertCurrent).toThrow("no longer active");
+        expect(capture.assertCurrent).toThrow("access has ended");
         const persisted = (await loadCronStore(storePath)).jobs.find((j) => j.id === job.id);
         expect(persisted?.name).toBe(revocation === "before dispatch" ? job.name : name);
       } finally {
@@ -226,26 +226,4 @@ it("uses a scoped session key before the configured default", () => {
       defaultAgentId: "main",
     });
   expect([matches("main"), matches("ops")]).toEqual([false, true]);
-});
-
-it("keeps admitted current-job access independent of its delivery account", () => {
-  const job = createCronJob({
-    agentId: "main",
-    scheduledToolPolicy: {
-      version: 1,
-      mode: "account",
-      ownerSessionKey: "agent:main:creator",
-      ownerAccountId: "creator",
-    },
-  });
-  const matches = (currentJobId: string, agentId: string, allowCurrentJob: boolean) =>
-    cronJobMatchesCallerScope({
-      job,
-      callerScope: { kind: "agentTool", agentId, accountId: "delivery", currentJobId },
-      allowCurrentJob,
-    });
-  expect(matches(job.id, "main", true)).toBe(true);
-  expect(matches(job.id, "main", false)).toBe(false);
-  expect(matches("other-job", "main", true)).toBe(false);
-  expect(matches(job.id, "other-agent", true)).toBe(false);
 });

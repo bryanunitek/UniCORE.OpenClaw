@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-const UNIX_SOCKET_PATH_BYTES = 103;
+import { fitsBrokerSocketPath } from "./socket-directory.js";
 
 export type NativeResourceAuthority = {
   endpoint: string;
@@ -22,7 +21,7 @@ export function createNativeResourceAuthority(): NativeResourceAuthority {
   const directory =
     process.platform === "win32"
       ? undefined
-      : Buffer.byteLength(join(preferred, "resource.sock")) <= UNIX_SOCKET_PATH_BYTES
+      : fitsBrokerSocketPath(preferred, "resource.sock")
         ? preferred
         : join("/tmp", name);
   const secret = randomBytes(32).toString("hex");

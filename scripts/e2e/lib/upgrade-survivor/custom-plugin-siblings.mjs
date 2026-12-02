@@ -5,7 +5,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { compareReleaseVersions } from "../../../lib/release-version.mjs";
 import { readJson, write } from "../fixtures/common.mjs";
 import { readDatabase } from "./observations.mjs";
 
@@ -224,19 +223,11 @@ function digest(file) {
 }
 
 function seed() {
-  // This scenario exits before the shared config recipe; adapt its own baseline seed.
-  const heartbeatRetired = compareReleaseVersions(
-    process.env.OPENCLAW_UPGRADE_SURVIVOR_BASELINE_VERSION ?? "",
-    "2026.11.5-beta.1",
-  );
-  const defaults = { workspace: path.join(root, "workspace") };
-  if (heartbeatRetired === null || heartbeatRetired < 0) {
-    defaults.heartbeat = { every: "0m" };
-  }
   write(registrations, "");
   const observe = (surface) => `fs.appendFileSync(${JSON.stringify(registrations)}, JSON.stringify({
       value,
       surface: ${JSON.stringify(surface)},
+      pid: process.pid,
       stateDir: process.env.OPENCLAW_STATE_DIR,
       source: import.meta.url,
       sharedSource,
@@ -364,7 +355,7 @@ for (let offset = 0; offset < bytes.length; offset += 64 * 1024) {
         auth: { mode: "token", token: "survivor-sibling-token" },
         controlUi: { enabled: false },
       },
-      agents: { defaults },
+      agents: { defaults: { workspace: path.join(root, "workspace") } },
       plugins: {
         allow: [pluginId],
         load: { paths: [pluginRoot] },
@@ -389,34 +380,58 @@ function inspect(stage) {
   console.log(`${stage}: enabled sibling-import plugin loaded`);
 }
 
-function assertCanary() {
-  const events = fs
+function readRegistrations() {
+  return fs
     .readFileSync(registrations, "utf8")
     .trim()
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+}
+
+function assertUpdateImports(updatePath) {
+  const update = readJson(updatePath);
+  assert.equal(update.status, "ok", "Sibling upgrade did not succeed");
+  const passed = (name) => update.steps.some((step) => step.name === name && step.exitCode === 0);
+  const activated =
+    !passed("candidate-doctor-lint") &&
+    (passed("update-driver-handoff") ||
+      update.steps.some((step) => step.name === "activated-gateway-startup"));
+  const events = readRegistrations();
   const canary = events.filter(
     (event) => event.stateDir !== stateDir && event.stateDir?.includes("openclaw-update-canary-"),
   );
-  assert(
-    canary.some((event) => event.surface === "doctor-contract"),
-    "No custom plugin Doctor contract execution from the private update canary; healthy readiness alone does not prove sibling imports",
-  );
-  assert(
-    canary.some((event) => event.surface === "runtime" && event.argv.includes("--update-canary")),
-    "The private Gateway canary did not register the enabled custom plugin",
-  );
-  for (const event of canary) {
-    assert.equal(event.value, marker, "Canary loaded the wrong sibling source");
-    for (const field of ["source", "sharedSource"]) {
-      const url = new URL(event[field]);
-      assert.equal(url.protocol, "file:", `Canary ${field} is not a file URL`);
-      const relative = path.relative(event.stateDir, fileURLToPath(url));
-      assert(
-        relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative),
-        `Canary ${field} resolved outside its private state: ${event[field]}`,
-      );
+  if (activated) {
+    assert(passed("openclaw doctor"), "Activated upgrade did not complete installed Doctor");
+    const doctor = events.filter(
+      (event) => event.surface === "doctor-contract" && event.stateDir === stateDir,
+    );
+    assert(doctor.length > 0, "Installed Doctor did not execute the sibling plugin contract");
+    for (const event of doctor) {
+      assert.equal(event.value, marker, "Installed Doctor loaded the wrong sibling source");
+      assert.equal(event.sourceSha256, digest(path.join(pluginRoot, "doctor-contract-api.mjs")));
+      assert.equal(event.sharedSourceSha256, digest(path.join(sharedRoot, "value.mjs")));
+    }
+  } else {
+    assert(
+      canary.some((event) => event.surface === "doctor-contract"),
+      "No custom plugin Doctor contract execution from the private update canary; healthy readiness alone does not prove sibling imports",
+    );
+    assert(
+      canary.some((event) => event.surface === "runtime" && event.argv.includes("--update-canary")),
+      "The private Gateway canary did not register the enabled custom plugin",
+    );
+    for (const event of canary) {
+      assert.equal(event.value, marker, "Canary loaded the wrong sibling source");
+      for (const field of ["source", "sharedSource"]) {
+        const url = new URL(event[field]);
+        assert.equal(url.protocol, "file:", `Canary ${field} is not a file URL`);
+        const relative = path.relative(event.stateDir, fileURLToPath(url));
+        assert(
+          relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative),
+          `Canary ${field} resolved outside its private state: ${event[field]}`,
+        );
+      }
     }
   }
   const config = readJson(configPath);
@@ -431,11 +446,11 @@ function assertCanary() {
     assert.equal(digest(file), expected, `Updater changed original plugin source: ${file}`);
   }
   write(
-    path.join(artifacts, "sibling-canary.json"),
-    JSON.stringify({ marker, registrations: canary }, null, 2),
+    path.join(artifacts, "sibling-update-imports.json"),
+    JSON.stringify({ marker, activated, registrations: activated ? events : canary }, null, 2),
   );
   console.log(
-    `canary: ${canary.length} actual plugin executions resolved sibling source; original files preserved`,
+    `${activated ? "installed Doctor" : "private canary"}: sibling imports resolved; original files preserved`,
   );
 }
 
@@ -444,6 +459,16 @@ function assertActivation() {
   assert.equal(activation.databasePath, path.join(stateDir, "state", "openclaw.sqlite"));
   assert.equal(activation.entries.length, 3, "Activation did not author all fixture records");
   process.kill(activation.processId, 0);
+  const runtime = readRegistrations().find(
+    (event) =>
+      event.surface === "runtime" &&
+      event.pid === activation.processId &&
+      event.stateDir === stateDir,
+  );
+  assert(runtime, "Ready Gateway did not register the sibling plugin");
+  assert.equal(runtime.value, marker, "Ready Gateway loaded the wrong sibling source");
+  assert.equal(runtime.sourceSha256, digest(path.join(pluginRoot, "index.mjs")));
+  assert.equal(runtime.sharedSourceSha256, digest(path.join(sharedRoot, "value.mjs")));
   const config = readJson(configPath);
   assert.equal(config.plugins.slots.contextEngine, pluginId);
   readDatabase(activation.databasePath, (database) => {
@@ -487,8 +512,8 @@ if (mode === "seed") {
   assertRefusal(packageRoot, exitCode);
 } else if (mode === "cleanup-refusal") {
   cleanupRefusal();
-} else if (mode === "assert-canary") {
-  assertCanary();
+} else if (mode === "assert-update-imports") {
+  assertUpdateImports(packageRoot);
 } else if (mode === "assert-activation") {
   assertActivation();
 } else {

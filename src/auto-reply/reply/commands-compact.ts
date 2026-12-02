@@ -88,7 +88,6 @@ export async function handleCompactCommand(
     return unauthorized;
   }
   const operatorAuthority = params.opts?.operatorAuthority;
-  operatorAuthority?.assertCurrent();
   const targetSessionEntry = params.commandInvocationSignal
     ? params.compactionSessionEntry
     : (params.sessionStore?.[params.sessionKey] ?? params.sessionEntry);
@@ -154,9 +153,7 @@ export async function handleCompactCommand(
   let compactionAccepted = false;
   let ingressAdopted = false;
   const assertOwnerBeforeAcceptance = () => {
-    operatorAuthority?.assertCurrent();
     if (!compactionAccepted) {
-      params.command.assertOwnerCurrent?.();
       assertOwnerCurrent?.();
     }
   };
@@ -342,11 +339,10 @@ export async function handleCompactCommand(
             conversationRoutePeerId: params.ctx.ConversationRoutePeerId,
             chatType: normalizeChatType(params.ctx.ChatType),
             skillsSnapshot: expectedSession.skillsSnapshot,
+            toolOverrides: expectedSession.toolOverrides,
             provider: params.provider,
             model: params.model,
-            authProfileId:
-              compactionCliTarget.cliSessionBinding?.authProfileId ??
-              expectedSession.authProfileOverride,
+            authProfileId: expectedSession.authProfileOverride,
             authProfileIdSource: resolveCollapsedSessionAuthPinSource(expectedSession),
             contextTokenBudget,
             agentHarnessId: compactionCliTarget.agentHarnessId,
@@ -434,9 +430,10 @@ export async function handleCompactCommand(
         );
         const reason = formatCompactionReason(result.reason);
         const line = `${compactLabel}${reason ? `: ${reason}` : ""} • ${contextSummary}`;
+        const details = parseCompactionDetails(result.result?.details);
         const degradedNotice =
-          didCompact && parseCompactionDetails(result.result?.details)?.qualityDegraded
-            ? `\n${createCompactionNoticePayload({ phase: "degraded" }).text}`
+          didCompact && details?.qualityDegraded
+            ? `\n${createCompactionNoticePayload({ phase: "degraded", summaryRefused: details.summaryRefused }).text}`
             : "";
         runtime.enqueueSystemEvent(line, {
           sessionKey: resolveSystemEventQueueKey(params.sessionKey, sessionAgentId),

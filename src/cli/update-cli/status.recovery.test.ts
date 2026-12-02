@@ -5,17 +5,21 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { listDirectoryTreeStrict } from "../../infra/directory-walk.js";
 import * as marker from "../../infra/update-capture-privacy-marker.js";
+// Prepare the lazy production graph during collection, not inside the first test timeout.
+import { inspectUpdateRecoveryBackups } from "../../infra/update-recovery-backup-status.js";
+import * as updateHistory from "../../infra/update-run-reader.js";
 import { createUpdateRunRecordFixture } from "../../infra/update-run-record.test-support.js";
 import { updateStatusCommand as updateStatus } from "./status.js";
-// Prepare the lazy production graph during collection, not inside the first test timeout.
-import "../../infra/update-recovery-backup-status.js";
 
 const mocks = vi.hoisted(() => ({
   readRun: vi.fn<typeof import("../../infra/update-run-reader.js").getUpdateRunAsync>(),
   log: vi.fn(),
   writeJson: vi.fn(),
 }));
-vi.mock("../../infra/update-run-reader.js", () => ({ getUpdateRunAsync: mocks.readRun }));
+vi.mock("../../infra/update-run-reader.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/update-run-reader.js")>()),
+  getUpdateRunAsync: mocks.readRun,
+}));
 // Windows may canonicalize a recorded path's case or 8.3 spelling.
 const pinSpelling = vi.hoisted(() => ({
   canonical: undefined as ((p: string) => string) | undefined,
@@ -171,6 +175,26 @@ async function run(c: Capture) {
     }),
   );
 }
+
+it.each([
+  ["absent", "warning"],
+  ["failed", "unresolved"],
+  ["unavailable", "unreadable"],
+] as const)("reuses one injected %s ledger observation", async (state, status) => {
+  const c = await capture();
+  const row = state === "failed" ? await run(c) : undefined;
+  const readRun = vi.fn(async () => {
+    if (state === "unavailable") {
+      throw new Error("selected state engine unavailable");
+    }
+    return row;
+  });
+  const [set] = await inspectUpdateRecoveryBackups(readRun);
+  expect(set).toMatchObject({ status });
+  expect(readRun).toHaveBeenCalledExactlyOnceWith(c.manifest.runId);
+  expect(mocks.readRun).not.toHaveBeenCalled();
+  expect(await text(c.manifestPath)).toBe(c.raw);
+});
 
 it("reports standalone Doctor captures as manual evidence", async () => {
   const c = await capture(`doctor-${firstId}`);
@@ -388,26 +412,81 @@ it.each([
     expect(await text(c.manifestPath)).toBe("{");
   }
 });
-it("keeps failed recovery ambiguous beside an unreadable marked capture", async () => {
-  const c = await capture();
-  const damaged = await capture(secondId);
-  await fs.writeFile(damaged.manifestPath, "{");
-  const row = await run(c);
-  mocks.readRun.mockImplementation(async (id) => (id === firstId ? row : undefined));
-  expect((await inspect()).recoverySets).toMatchObject([
-    { runId: firstId, status: "ambiguous" },
-    { directory: damaged.directory, status: "unreadable" },
-  ]);
-  expect(await text(damaged.manifestPath)).toBe("{");
-});
+it.each(["unreadable", "orphan"] as const)(
+  "keeps failed recovery ambiguous beside %s marked evidence",
+  async (kind) => {
+    const c = await capture();
+    const other = await capture(secondId);
+    if (kind === "unreadable") {
+      await fs.writeFile(other.manifestPath, "{");
+    }
+    const row = await run(c);
+    mocks.readRun.mockImplementation(async (id) => (id === firstId ? row : undefined));
+    expect((await inspect()).recoverySets).toMatchObject([
+      { runId: firstId, status: "ambiguous" },
+      { directory: other.directory, status: kind === "unreadable" ? "unreadable" : "warning" },
+    ]);
+    expect(await text(other.manifestPath)).toBe(kind === "unreadable" ? "{" : other.raw);
+  },
+);
 it("reports a capture-root enumeration failure globally", async () => {
   const store = `${stateDir}.update-captures`;
   await fs.writeFile(store, "not a directory");
   const status = await inspect();
-  expect(status.recoverySetsError).toMatch(/ENOTDIR|not a directory/i);
+  expect(status.recoverySetsError).toMatch(/not a directory/i);
   expect(status).not.toHaveProperty("recoverySets");
   expect(await text(store)).toBe("not a directory");
 });
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "keeps unreadable captures beside readable ones without losing the recovery set",
+  async () => {
+    const c = await capture();
+    const locked = await capture(secondId);
+    await fs.chmod(locked.directory, 0o000);
+    try {
+      mocks.readRun.mockResolvedValue(await run(c));
+      const status = await inspect();
+      expect(status).not.toHaveProperty("recoverySetsError");
+      expect(status.recoverySets).toMatchObject([
+        { runId: firstId, manifestPath: c.manifestPath },
+        { directory: locked.directory, status: "unreadable" },
+      ]);
+      expect(await text(c.manifestPath)).toBe(c.raw);
+    } finally {
+      await fs.chmod(locked.directory, 0o755);
+      expect(await text(locked.manifestPath)).toBe(locked.raw);
+    }
+  },
+);
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
+  { target: "root", mode: "000" },
+  { target: "parent", mode: "000" },
+  { target: "root", mode: "0444" },
+])(
+  "keeps the recovery set when the capture $target is unreadable (mode $mode)",
+  async ({ target, mode }) => {
+    const c = await capture();
+    const store = `${stateDir}.update-captures`;
+    const locked = target === "root" ? store : root;
+    if (mode === "0444") {
+      await fs.writeFile(path.join(store, ".DS_Store"), "fixture");
+    }
+    await fs.chmod(locked, Number.parseInt(mode, 8));
+    try {
+      mocks.readRun.mockResolvedValue(await run(c));
+      const status = await inspect();
+      expect(status).not.toHaveProperty("recoverySetsError");
+      const unreadable = mode === "0444" ? c.directory : store;
+      expect(status.recoverySets).toMatchObject([{ directory: unreadable, status: "unreadable" }]);
+      expect(status.recoverySets[0].message).toContain(
+        mode === "0444" ? "Update capture at" : "capture root",
+      );
+    } finally {
+      await fs.chmod(locked, 0o755);
+      expect(await text(c.manifestPath)).toBe(c.raw);
+    }
+  },
+);
 it("reports one failed set as unresolved and multiple failed sets as ambiguous", async () => {
   const c = await capture();
   mocks.readRun.mockResolvedValue(await run(c));
@@ -455,13 +534,33 @@ it("reports a set from a failure that never activated as stale and directs it to
   });
   expect((await inspect()).recoverySets[0].status).toBe("unresolved");
 });
-it.each(["committed", "restored", "never-activated"] as const)(
+it.each(["committed", "restored", "never-activated", "superseded"] as const)(
   "does not let a %s capture obscure one failed recovery source",
   async (outcome) => {
     const failed = await capture();
     const older = await capture(secondId);
     const olderRun = await run(older);
-    if (outcome === "never-activated") {
+    const failedRun = await run(failed);
+    using listRuns = vi.spyOn(updateHistory, "listUpdateRuns");
+    if (outcome === "superseded") {
+      olderRun.status = "succeeded";
+      const successor = createUpdateRunRecordFixture("33333333-3333-4333-8333-333333333333", {
+        status: "succeeded",
+        createdAtMs: 3,
+        updatedAtMs: 4,
+        finishedAtMs: 4,
+        verification: {
+          serviceRunning: true,
+          versionMatch: true,
+          settled: true,
+          coreReady: true,
+          pluginErrors: [],
+        },
+      });
+      listRuns.mockImplementation((input = {}) =>
+        input.succeeded ? [successor, olderRun] : [successor, failedRun, olderRun],
+      );
+    } else if (outcome === "never-activated") {
       olderRun.steps = [
         { step: "requested", status: "completed" },
         { step: "original-state-capture", status: "completed" },
@@ -470,15 +569,21 @@ it.each(["committed", "restored", "never-activated"] as const)(
     } else {
       await terminal(older, outcome);
     }
-    const failedRun = await run(failed);
     mocks.readRun.mockImplementation(async (id) => (id === firstId ? failedRun : olderRun));
     const sets = (await inspect()).recoverySets;
-    expect(sets.find((set: { runId: string }) => set.runId === firstId)).toMatchObject({
-      status: "unresolved",
-      nextAction: expect.stringContaining(failed.manifestPath),
-      message: expect.stringContaining("Retained original state requires manual inspection"),
-    });
-    expect(sets.find((set: { runId: string }) => set.runId === secondId).status).toBe("stale");
+    // A later verified successful update also supersedes the failed run's source.
+    expect(sets.find((set: { runId: string }) => set.runId === firstId)).toMatchObject(
+      outcome === "superseded"
+        ? { status: "warning", nextAction: "openclaw update cleanup --dry-run" }
+        : {
+            status: "unresolved",
+            nextAction: expect.stringContaining(failed.manifestPath),
+            message: expect.stringContaining("Retained original state requires manual inspection"),
+          },
+    );
+    expect(sets.find((set: { runId: string }) => set.runId === secondId).status).toBe(
+      outcome === "superseded" ? "warning" : "stale",
+    );
     expect(await text(failed.manifestPath)).toBe(failed.raw);
     expect(await text(older.manifestPath)).toBe(older.raw);
   },
@@ -517,6 +622,7 @@ it("validates forward resolution against retained generations without writing", 
   };
   mocks.readRun.mockResolvedValue(row);
   expect((await inspect()).recoverySets[0]).toMatchObject({ status: "forward-resolved" });
+  expect(mocks.readRun).toHaveBeenCalledExactlyOnceWith(c.manifest.runId);
   expect(new Set(await fs.readdir(c.directory))).toEqual(new Set([markerFile, "manifest.json"]));
   const candidate = {
     ...c.manifest,

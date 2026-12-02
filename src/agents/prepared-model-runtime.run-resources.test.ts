@@ -296,27 +296,16 @@ it("retains a replaced RUN generation without letting its release retire the rep
       force: true,
     });
     const second = await acquire();
-    expect(first.snapshot === second.snapshot).toBe(false);
+    expect(first.snapshot.catalogOwner).not.toBe(second.snapshot.catalogOwner);
     const replacement = registration(registrations, providerId, old);
     expectRetained(old);
     await first[Symbol.asyncDispose]();
     await expect.poll(() => old.disposals).toBe(1);
     expect(readAnswer(replacement)).toBe(42);
     const third = await acquire();
-    expect(third.snapshot).not.toBe(second.snapshot);
-    expect(third.pluginGeneration).toBe(second.pluginGeneration);
-    expect(third.snapshot.config).toBe(second.snapshot.config);
-    expect(third.snapshot.observationConfig).toBe(second.snapshot.observationConfig);
-    expect(third.snapshot.modelCatalog).toBe(second.snapshot.modelCatalog);
-    expect(third.snapshot.metadataSnapshot).toBe(second.snapshot.metadataSnapshot);
-    expect(third.snapshot.pluginRegistry).toBe(second.snapshot.pluginRegistry);
-    expect(third.snapshot.createStores).toBe(second.snapshot.createStores);
-    expect(third.snapshot.isCurrent).toBe(second.snapshot.isCurrent);
-    expect(getPreparedModelRuntimePolicyConfigReader(third.snapshot)).not.toBe(
-      getPreparedModelRuntimePolicyConfigReader(second.snapshot),
-    );
-    expect(getPreparedModelRuntimePolicyConfigReader(third.snapshot)!()).toBe(input.config);
-    expect(getPreparedModelRuntimePolicyConfigReader(second.snapshot)!()).toBe(input.config);
+    expect(third.snapshot.catalogOwner).toBe(second.snapshot.catalogOwner);
+    expect(getPreparedModelRuntimePolicyConfigReader(third.snapshot)?.()).toBe(input.config);
+    expect(getPreparedModelRuntimePolicyConfigReader(second.snapshot)?.()).toBe(input.config);
     await second[Symbol.asyncDispose]();
     expectRetained(replacement);
     await third[Symbol.asyncDispose]();

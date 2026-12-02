@@ -1,6 +1,5 @@
-/** Scheduled shared-session turns use the ordinary reply admission and delivery owners. */
-import type { AdmittedRunOperatorAuthority } from "../agents/admitted-run-context.js";
 import { resolveCronStyleNow } from "../agents/current-time.js";
+import type { ScheduledSessionAutomation } from "../auto-reply/reply/session-event-contract.js";
 import {
   captureSessionEventTargetForHost as captureSessionEventTarget,
   enqueueSessionEventForHost as enqueueSessionEvent,
@@ -8,6 +7,9 @@ import {
 import { getLoadedChannelPluginForRead } from "../channels/plugins/registry-loaded.js";
 import { getRuntimeConfig } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+/** Scheduled shared-session turns use the ordinary reply admission and delivery owners. */
+import { isOperatorAuthorityUnavailable } from "../infra/operator-authority-error.js";
+import { GatewayDispatchUnavailableError } from "../infra/restart-recovery-errors.js";
 import { resolveSystemEventQueueKey } from "../infra/system-event-ownership.js";
 import { prepareAutomationSystemEvents } from "../infra/system-events.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
@@ -29,7 +31,7 @@ import { readCronScratchSnapshot } from "./scratch-read.js";
 import type { CronServiceDeps } from "./service/state.js";
 import { resolveCronDeliverySessionKey } from "./session-target.js";
 import { resolveCronJobsStorePathFromConfigAsync } from "./store.js";
-import type { CronResolvedDeliveryState } from "./types.js";
+import type { CronResolvedDeliveryState, CronRunErrorClassification } from "./types.js";
 
 type SessionRun = NonNullable<CronServiceDeps["runSessionEvent"]>;
 
@@ -60,6 +62,7 @@ export async function runCronSessionTurn(
     cfg: OpenClawConfig;
     agentId: string;
     sessionKey: string;
+    cronStorePath?: string;
   },
 ): ReturnType<SessionRun> {
   const { job } = params;
@@ -80,15 +83,47 @@ export async function runCronSessionTurn(
     params.sessionPreparation?.notices ??
     (await prepareAutomationSystemEvents(queueKey, job.id, job.state.runningAtMs));
   let noticesStarted = false;
-  let operatorAuthority: AdmittedRunOperatorAuthority | undefined;
-  let controlUiAdmin: true | undefined;
-  using operatorLease = new DisposableStack();
+  let operator: Awaited<
+    ReturnType<typeof import("../gateway/cron-operator-source.js").restoreCronOperatorSource>
+  >;
+  using _ = { [Symbol.dispose]: () => operator?.release() };
+  let operatorAdmissionFailure: CronRunErrorClassification | undefined;
   const assertCurrent = () => {
     params.assertCurrent();
-    operatorAuthority?.assertCurrent();
     if (!noticesStarted) {
       notices.assertCurrent();
     }
+  };
+  const restoreOperator = async (
+    signal?: AbortSignal,
+  ): Promise<Pick<ScheduledSessionAutomation, "operatorAuthority" | "automationAdmin">> => {
+    operator?.release();
+    operator = undefined;
+    const { restoreCronOperatorSource } = await import("../gateway/cron-operator-source.js");
+    try {
+      operator = await restoreCronOperatorSource({
+        job,
+        target: { agentId: params.agentId, sessionKey: params.sessionKey },
+        signal,
+        deliveryAttemptFence: params.deliveryAttemptFence,
+      });
+    } catch (error) {
+      // The event receipt reports display text; cron still owns the retry decision.
+      if (error instanceof CronOperatorSourceError) {
+        operatorAdmissionFailure = { kind: "permanent" };
+      } else if (
+        isOperatorAuthorityUnavailable(error) ||
+        (error instanceof GatewayDispatchUnavailableError && error.retryable)
+      ) {
+        operatorAdmissionFailure = { kind: "reason", reason: "server_error" };
+      }
+      throw error;
+    }
+    assertCurrent();
+    return {
+      operatorAuthority: operator?.authority,
+      automationAdmin: operator?.automationAdmin ? true : undefined,
+    };
   };
   try {
     const delivery =
@@ -98,25 +133,7 @@ export async function runCronSessionTurn(
       assertCurrent,
     });
     assertCurrent();
-    if (job.operatorSource) {
-      if (!expectedTarget.sessionId) {
-        throw new CronOperatorSourceError("Scheduled operator source conversation is unavailable");
-      }
-      const { restoreCronOperatorSource } = await import("../gateway/cron-operator-source.js");
-      const operator = await restoreCronOperatorSource({
-        job,
-        agentId: params.agentId,
-        sessionKey: params.sessionKey,
-        signal: params.abortSignal,
-        deliveryAttemptFence: params.deliveryAttemptFence,
-      });
-      if (operator) {
-        operatorLease.defer(operator.release);
-        operatorAuthority = operator.authority;
-        controlUiAdmin = operator.controlUiAdmin ? true : undefined;
-      }
-      assertCurrent();
-    }
+    const admission = job.operatorSource ? await restoreOperator(params.abortSignal) : undefined;
     const requestedChat = delivery?.deliveryRequested && delivery.deliveryPlan.mode !== "webhook";
     const deliverySessionKey = resolveCronDeliverySessionKey(job);
     // Only a result committed to this same destination can satisfy an internal announcement.
@@ -193,7 +210,7 @@ export async function runCronSessionTurn(
       params.sessionPreparation?.scratch ??
       (
         await readCronScratchSnapshot(
-          await resolveCronJobsStorePathFromConfigAsync(params.cfg),
+          params.cronStorePath ?? (await resolveCronJobsStorePathFromConfigAsync(params.cfg)),
           { kind: "job", jobId: job.id, createdAtMsFallback: job.createdAtMs },
           {},
           { assertCurrent, signal: params.abortSignal },
@@ -228,15 +245,16 @@ export async function runCronSessionTurn(
       source: "cron",
       contextKey: `cron:${job.id}`,
       expectedTarget,
-      createIfMissing: job.operatorSource ? undefined : true,
+      createIfMissing: true,
       deliveryContext: route,
       abortSignal: params.abortSignal,
       scheduledAutomation: {
         job,
         occurrence: params.occurrence,
-        operatorAuthority,
-        controlUiAdmin,
+        ...admission,
+        readmitOperator: admission ? restoreOperator : undefined,
         admissionSource: params.admissionSource,
+        providerRunSlot: params.providerRunSlot,
         prepare: params.prepare,
         preparePrompt: async (cfg) => {
           const { applyLegacyHeartbeatPromptContribution } =
@@ -269,6 +287,7 @@ export async function runCronSessionTurn(
         deliveryAttemptFence:
           requestedChat && (route || conversationDelivery)
             ? {
+                recordWithheld: params.deliveryAttemptFence?.recordWithheld,
                 beforeAttempt: beforeDeliver,
                 assertCurrent: () => {
                   params.deliveryAttemptFence?.assertCurrent();
@@ -348,9 +367,15 @@ export async function runCronSessionTurn(
       admissionDeferred: result.admissionDeferred,
       admissionDeferredReason: result.admissionDeferredReason,
       interruptedByRestart: result.interruptedByRestart,
-      errorClassification: result.terminalOutcome
-        ? resolveCronAgentErrorClassification(result.terminalOutcome, result.errorReason)
-        : undefined,
+      errorClassification:
+        operatorAdmissionFailure ??
+        (result.terminalOutcome
+          ? resolveCronAgentErrorClassification(
+              result.terminalOutcome,
+              result.errorReason,
+              result.automationResult?.errorClassification,
+            )
+          : result.automationResult?.errorClassification),
       error:
         result.error ??
         (result.status === "cancelled" ? "Automation session turn was cancelled" : undefined),
@@ -387,13 +412,13 @@ export async function runCronSessionTurn(
       ...(result.nextCheckMs !== undefined ? { nextCheck: { delayMs: result.nextCheckMs } } : {}),
     };
   } catch (error) {
-    if (!(error instanceof CronOperatorSourceError)) {
+    if (!operatorAdmissionFailure) {
       throw error;
     }
     return {
       status: "error",
-      error: error.message,
-      errorClassification: { kind: "permanent" },
+      error: error instanceof Error ? error.message : String(error),
+      errorClassification: operatorAdmissionFailure,
       executionStarted: false,
     };
   } finally {

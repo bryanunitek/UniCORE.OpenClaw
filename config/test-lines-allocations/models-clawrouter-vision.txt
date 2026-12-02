@@ -1,2 +1,0 @@
-# Exact-ID image-input fallback regression cases for ClawRouter.
-4

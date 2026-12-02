@@ -7,34 +7,53 @@ import {
 } from "../../scripts/lib/ci-test-runtime.mts";
 
 const nodeOnly = "src/cli/cli-process-diagnostics.test.ts";
-const bothHosts = "src/infra/sqlite-schema-facts.native.test.ts";
+const gitRelease = "src/infra/git-release.test.ts";
+const bothHosts = "src/infra/sqlite-schema-facts.physical-cache.test.ts";
 const bunEligible = "src/agents/sandbox/docker.execDockerRaw.enoent.test.ts";
 const config = "test/vitest/vitest.unit-fast.config.ts";
 
 describe("CI runtime job inventory", () => {
-  it.each(["bun-all", "dual-all"] as const)(
-    "keeps forced-GC retention on Node under %s",
-    (policy) => {
-      const file = "src/gateway/control-ui-session-pr-prepared-read.retention.test.ts";
-      expect(resolveCiTestRuntimeSelections({ targets: [file] }, policy)).toEqual([
-        { runtime: "node" },
+  it.each([
+    [nodeOnly, bothHosts],
+    [nodeOnly, "test/scripts/vitest-pair-benchmark.test.ts"],
+    [gitRelease, bothHosts],
+  ])(
+    "keeps Node-only %s and both-host %s coverage in a mixed bun-all group",
+    (nodeContract, bothHost) => {
+      const group = { configs: [config], includePatterns: [nodeContract, bothHost, bunEligible] };
+      const original = resolveCiTestRuntimeSelections(group, "bun-all");
+      expect(original).toEqual([
+        { runtime: "node", vitestArgs: [path.resolve(nodeContract), path.resolve(bothHost)] },
+        { runtime: "bun", vitestArgs: ["--exclude=" + path.resolve(nodeContract)] },
       ]);
+      expect(ciTestShardRuntimes({ groups: [group] }, "bun-all")).toEqual(["node", "bun"]);
+      expect(
+        ciTestShardRuntimes(
+          { groups: [{ configs: [config], includePatterns: [nodeContract] }] },
+          "bun-all",
+        ),
+      ).toEqual(["node"]);
     },
   );
-  it("keeps Node exceptions once and both-host coverage in a mixed bun-all group", () => {
-    const group = { configs: [config], includePatterns: [nodeOnly, bothHosts, bunEligible] };
-    const original = resolveCiTestRuntimeSelections(group, "bun-all");
-    expect(original).toEqual([
-      { runtime: "node", vitestArgs: [path.resolve(nodeOnly), path.resolve(bothHosts)] },
-      { runtime: "bun", vitestArgs: ["--exclude=" + path.resolve(nodeOnly)] },
-    ]);
-    expect(ciTestShardRuntimes({ groups: [group] }, "bun-all")).toEqual(["node", "bun"]);
-    expect(
-      ciTestShardRuntimes(
-        { groups: [{ configs: [config], includePatterns: [nodeOnly] }] },
-        "bun-all",
-      ),
-    ).toEqual(["node"]);
+
+  it.each([
+    { configs: ["test/vitest/vitest.infra.config.ts"] },
+    { targets: [gitRelease] },
+    { configs: ["test/vitest/vitest.infra.config.ts"], includePatterns: [gitRelease] },
+  ])("runs Git release contracts on Node under bun-all: %j", (selection) => {
+    const selected = resolveCiTestRuntimeSelections(selection, "bun-all");
+    if ("includePatterns" in selection || "targets" in selection) {
+      expect(selected).toEqual([{ runtime: "node" }]);
+    } else {
+      expect(selected[0]).toEqual({
+        runtime: "node",
+        vitestArgs: expect.arrayContaining([path.resolve(gitRelease)]),
+      });
+      expect(selected[1]).toEqual({
+        runtime: "bun",
+        vitestArgs: expect.arrayContaining([`--exclude=${path.resolve(gitRelease)}`]),
+      });
+    }
   });
 
   it("includes inherited CLI arguments when selecting grouped runtime jobs", () => {

@@ -281,6 +281,41 @@ test.each([
   }
 });
 
+test("a terminal retry delivers both the unattached poll and the final output", async () => {
+  const h = pollFixture("first-output\n");
+  h.guard();
+  await h.poll("interrupted");
+  appendOutput(h.session, "stderr", "final-output\n");
+  markExited(h.session, 0, null, "completed");
+
+  const retry = await h.poll("retry");
+  expect(resultText(retry)).toContain("first-output\nfinal-output\n\nProcess exited with code 0.");
+  h.appendTurn("retry");
+  h.persist("retry", retry);
+  expect(resultText(await h.poll("observed"))).toContain("(no new output)");
+});
+
+test("a terminal retry retains stderr when stdout fills its own window", async () => {
+  const h = pollFixture();
+  h.session.maxOutputChars = 200_000;
+  h.guard();
+  appendOutput(h.session, "stderr", "WARN-KEEP\n");
+  appendOutput(h.session, "stdout", "A".repeat(30_000));
+  await h.poll("interrupted");
+  const final = "B".repeat(30_000);
+  appendOutput(h.session, "stdout", final);
+  markExited(h.session, 0, null, "completed");
+
+  const retry = await h.poll("retry");
+  const text = resultText(retry);
+  expect(text).toContain("earlier output is omitted");
+  expect(text.endsWith(`WARN-KEEP\n${final}\n\nProcess exited with code 0.`)).toBe(true);
+  expect(text.includes("AA")).toBe(false);
+  h.appendTurn("retry");
+  h.persist("retry", retry);
+  expect(resultText(await h.poll("observed"))).toContain("(no new output)");
+});
+
 test("a retained old snapshot cannot consume a successor poll delivery", async () => {
   const h = pollFixture("old-output\n");
   h.guard();
@@ -347,14 +382,7 @@ test("composes lazy process actions through generated declarations and JavaScrip
   const result = await run(`${composition}\nreturn await consume();`);
   expect(result, JSON.stringify(result)).toMatchObject({
     status: "completed",
-    value: [
-      {
-        id: "typed-process",
-        lines: 2,
-        output:
-          "FIRST\nSECOND\n\nAUTOMATIC COMPLETION WAKE IS UNAVAILABLE AFTER ENDING THIS TURN. IF THE TASK NEEDS THIS RESULT, USE POLL WITH A TIMEOUT TO COLLECT IT BEFORE ENDING THE TURN, UNLESS ANOTHER CONTINUATION IS ALREADY ARRANGED.",
-      },
-    ],
+    value: [{ id: "typed-process", lines: 2, output: "FIRST\nSECOND" }],
   });
 });
 

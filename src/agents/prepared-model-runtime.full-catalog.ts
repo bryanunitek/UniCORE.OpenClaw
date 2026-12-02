@@ -24,6 +24,11 @@ import { createPreparedModelCatalogProviderNormalizer } from "./model-catalog-pr
 import { buildPreparedModelCatalogSnapshot } from "./model-catalog.js";
 import type { ModelCatalogSnapshot } from "./model-catalog.types.js";
 import { modelTransportRoutesMatch } from "./model-compat-catalog.js";
+import { resolveModelCandidateChain } from "./model-fallback-candidates.js";
+import { resolveFallbackRateLimitModel } from "./model-fallback-rate-limit-model.js";
+import { modelKey } from "./model-ref-shared.js";
+import { resolveDefaultModelForAgent } from "./model-selection-config.js";
+import { resolveConfiguredModelFallbacks } from "./model-selection-resolve.js";
 import { applyModelServingContextLimit } from "./model-serving-context.js";
 import { createModelCatalogIdentityKeyResolver } from "./openai-model-routes.js";
 import {
@@ -43,7 +48,6 @@ import {
 import { acquirePreparedMediaCapabilityProviders } from "./prepared-model-runtime.plugin-generation.js";
 import type {
   PreparedRuntimeCapabilityModel,
-  PreparedModelCatalogInventory,
   PreparedModelRuntimeCatalogMode,
   PreparedModelRuntimePluginGeneration,
   PreparedModelRuntimeSnapshot,
@@ -331,19 +335,6 @@ export function materializePreparedModelCatalog(
 export const isPreparedModelCatalogFull = (snapshot: ModelCatalogSnapshot): boolean =>
   fullModelCatalogSnapshots.has(snapshot);
 
-/** Finalizes readiness and full-inventory provenance together after projection. */
-export function finalizePreparedModelCatalog(
-  catalog: ModelCatalogSnapshot,
-  inventory: PreparedModelCatalogInventory,
-  eligibleProviders: readonly string[],
-  acquiredNative: boolean,
-): void {
-  catalog.authoritative = acquiredNative && !catalog.refreshFailed && catalog.authoritative;
-  if (acquiredNative && eligibleProviders.every((provider) => inventory.providers.has(provider))) {
-    markPreparedModelCatalogFull(catalog);
-  }
-}
-
 /** Restores process-local provenance after a complete catalog crosses a worker boundary. */
 export function markPreparedModelCatalogFull(snapshot: ModelCatalogSnapshot): ModelCatalogSnapshot {
   fullModelCatalogSnapshots.add(snapshot);
@@ -368,6 +359,38 @@ export function createPreparedModelRuntimeSnapshot(
     pluginRegistry,
   } = pluginGeneration;
   const { configuredRuntimeModels, templateModelRegistry } = catalogFacts;
+  const fallbackRateLimitModels = withPluginRuntimeGenerationScope(
+    { metadataSnapshot: pluginMetadataSnapshot, pluginRegistry },
+    () => {
+      const models = new Map<string, Model | undefined>();
+      const selection = {
+        cfg: publishedConfig,
+        agentId: input.agentId,
+        manifestPlugins: pluginMetadataSnapshot,
+      };
+      if (resolveConfiguredModelFallbacks(selection).length === 0) {
+        return models;
+      }
+      const candidates = resolveModelCandidateChain({
+        ...selection,
+        ...resolveDefaultModelForAgent({ ...selection, allowPluginNormalization: false }),
+      });
+      for (const { provider, model: modelId } of candidates.length > 1 ? candidates : []) {
+        const key = modelKey(provider, modelId);
+        if (!models.has(key)) {
+          try {
+            models.set(
+              key,
+              resolveFallbackRateLimitModel({ provider, modelId, cfg: publishedConfig }),
+            );
+          } catch {
+            // Unavailable owners remain with normal candidate admission, including its error policy.
+          }
+        }
+      }
+      return models;
+    },
+  );
   const modelCatalog = materializePreparedModelCatalog(
     catalogFacts.modelCatalog,
     agentFacts.runtimeCapabilityModels,
@@ -415,6 +438,7 @@ export function createPreparedModelRuntimeSnapshot(
     loadFullModelCatalog: catalogAccess.loadFullModelCatalog,
     loadNativeModelCatalog: catalogAccess.loadNativeModelCatalog,
     configuredRuntimeModels,
+    fallbackRateLimitModels,
     configuredModelAliases: prepareConfiguredModelAliases(
       agentFacts,
       pluginGeneration,
@@ -426,12 +450,12 @@ export function createPreparedModelRuntimeSnapshot(
       pluginMetadataSnapshot,
     ),
     inlineProviderModels,
-    createStores: (publishedModels?: ReadonlyMap<string, readonly Model[]>) => {
+    createStores: (publishedModels, selectedModel) => {
       // Runtime keys and session extensions mutate per-run stores; parsed inputs stay shared.
       const authStorage = AuthStorage.inMemory(credentials);
       return {
         authStorage,
-        modelRegistry: templateModelRegistry.fork(authStorage, publishedModels),
+        modelRegistry: templateModelRegistry.fork(authStorage, publishedModels, selectedModel),
       };
     },
     routeModelResolutionMemo: new Map<string, Promise<Model>>(),

@@ -1,17 +1,31 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { releaseChildSpec } from "../../scripts/full-release-validation-policy.mjs";
+import {
+  compareReleaseJobsByName,
+  releaseChildSpec,
+} from "../../scripts/full-release-validation-policy.mjs";
 import { canonicalizeJsonValue } from "../../scripts/lib/canonical-json.mjs";
 import { releaseChildDispatchInputs } from "../../scripts/lib/full-release-child-request.mjs";
 import {
   discoverReusableReleaseChild,
   validateReusableReleaseChild,
 } from "../../scripts/lib/full-release-child-reuse.mjs";
+import { createReleaseEvidenceReplay } from "../../scripts/lib/release-evidence-replay.mjs";
+import { resolveTestNodeExecPath } from "../../src/test-utils/node-process.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+
+// Keep promise-based retry sleeps on the same clock as the deadline assertions.
+vi.mock("node:timers/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:timers/promises")>()),
+  setTimeout: (delay: number) =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, delay);
+    }),
+}));
 
 const REPOSITORY = "openclaw/openclaw";
 const TOOLING = "a".repeat(40);
@@ -19,7 +33,12 @@ const TARGET = "b".repeat(40);
 const PUBLISHER = "Seal full release child evidence / Seal child receipt";
 const NOW = Date.parse("2026-09-23T12:00:00Z");
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
-afterEach(() => vi.unstubAllEnvs());
+const testNodeExecPath = resolveTestNodeExecPath();
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 function digest(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex");
@@ -34,6 +53,7 @@ async function fixture(
   dispatchInputs?: Record<string, string>,
   workflowSha = TOOLING,
   workloadJobCount = 2,
+  runAttemptCount = 1,
 ) {
   const { workflow, suffix, displayName } = releaseChildSpec(role);
   const workflowRef = workflowSha === TARGET ? `release-ci/${TARGET.slice(0, 12)}-123` : "main";
@@ -52,7 +72,7 @@ async function fixture(
   };
   const run = {
     id: 101,
-    run_attempt: 1,
+    run_attempt: runAttemptCount,
     event: "workflow_dispatch",
     path: `.github/workflows/${workflow}@refs/heads/${workflowRef}`,
     display_title: `${displayName} ${dispatchId}`,
@@ -68,6 +88,7 @@ async function fixture(
   const parent = {
     ...run,
     id: 77,
+    run_attempt: 1,
     path: ".github/workflows/full-release-validation.yml",
     status: "completed",
     conclusion: "failure" as string | null,
@@ -97,17 +118,20 @@ async function fixture(
     "Upload sealed child evidence",
   ].map((name) => ({ name, status: "completed", conclusion: "success" }));
   const composite = {
-    effectiveRunAttempt: 1,
+    effectiveRunAttempt: runAttemptCount,
     plannedRunAttempt: 1,
-    jobs: jobs.slice(0, -1).map((job) => ({
-      acceptedRunAttempt: 1,
-      completedAt: job.completed_at,
-      conclusion: job.conclusion,
-      name: job.name,
-      startedAt: job.started_at,
-      status: job.status,
-      url: job.html_url,
-    })),
+    jobs: jobs
+      .slice(0, -1)
+      .toSorted(compareReleaseJobsByName)
+      .map((job) => ({
+        acceptedRunAttempt: runAttemptCount,
+        completedAt: job.completed_at,
+        conclusion: job.conclusion,
+        name: job.name,
+        startedAt: job.started_at,
+        status: job.status,
+        url: job.html_url,
+      })),
   };
   const receipt = {
     schema: "openclaw.full-release-child-evidence/v1",
@@ -128,13 +152,13 @@ async function fixture(
     compositeJobsSha256: jsonDigest(composite),
     dispatchActor: "github-actions[bot]",
     triggeringActor: "github-actions[bot]",
-    observedRunAttempts: [1],
+    observedRunAttempts: Array.from({ length: runAttemptCount }, (_, index) => index + 1),
     runId: "101",
     sha256: "",
   };
   const artifact = {
     id: 301,
-    name: `full-release-child-evidence-${TARGET}-${role}-101-1`,
+    name: `full-release-child-evidence-${TARGET}-${role}-101-${runAttemptCount}`,
     digest: "",
     expired: false,
     expires_at: "2026-10-01T00:00:00Z",
@@ -156,7 +180,9 @@ async function fixture(
   await seal();
   const lineage = { status: "ahead", merge_base_commit: { sha: TOOLING } };
   const runInventory = [run];
-  const attempts = [jobs];
+  const attempts = Array.from({ length: runAttemptCount }, (_, index) =>
+    index === 0 ? jobs : jobs.map((job) => ({ ...job, run_attempt: index + 1 })),
+  );
   const reads: string[] = [];
   const responses: Record<string, () => unknown> = {
     "actions/runs/101": () => run,
@@ -201,10 +227,14 @@ async function fixture(
         return { total_count: 0, artifacts: [] };
       }
       const attempt =
-        /^actions\/runs\/101\/attempts\/([1-9][0-9]*)\/jobs\?per_page=100&page=1$/u.exec(endpoint);
+        /^actions\/runs\/101\/attempts\/([1-9][0-9]*)\/jobs\?per_page=(100|50|30)&page=([1-9][0-9]*)$/u.exec(
+          endpoint,
+        );
       if (attempt) {
         const attemptJobs = attempts[Number(attempt[1]) - 1]!;
-        return { total_count: attemptJobs.length, jobs: attemptJobs };
+        const perPage = Number(attempt[2]);
+        const start = (Number(attempt[3]) - 1) * perPage;
+        return { total_count: attemptJobs.length, jobs: attemptJobs.slice(start, start + perPage) };
       }
       throw new Error(`Unexpected evidence read: ${endpoint}`);
     },
@@ -228,154 +258,52 @@ async function fixture(
   };
 }
 
-function crossQualificationTrees(data: Awaited<ReturnType<typeof fixture>>) {
-  const next = "c".repeat(40);
-  const entry = (path: string, sha: string, type = "blob") => ({
-    path,
-    sha,
-    type,
-    mode: type === "tree" ? "040000" : "100644",
-  });
-  const tree = (sha: string, entries: ReturnType<typeof entry>[]) => ({
-    sha,
-    truncated: false,
-    tree: entries,
-  });
-  const previousRoot = "1".repeat(40);
-  const nextRoot = "2".repeat(40);
-  const previousGithub = "3".repeat(40);
-  const nextGithub = "4".repeat(40);
-  const previousWorkflows = "5".repeat(40);
-  const nextWorkflows = "6".repeat(40);
-  const stable = "7".repeat(40);
-  const blobResponses: Record<string, unknown> = {};
-  const blob = (source: string) => {
-    const bytes = Buffer.from(source);
-    const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-    blobResponses[`git/blobs/${sha}`] = {
-      sha,
-      size: bytes.length,
-      encoding: "base64",
-      content: bytes.toString("base64"),
-    };
-    return sha;
-  };
-  const workflowBlob = blob("jobs:\n  checks:\n    uses: ./.github/workflows/shared.yml\n");
-  const sharedBlob = blob("jobs:\n  checks:\n    runs-on: ubuntu-latest\n");
-  const previous = tree(previousRoot, [
-    entry("scripts", stable, "tree"),
-    ...["config", "packages", "src", "test"].map((path) => entry(path, stable, "tree")),
-    entry("pnpm-lock.yaml", stable),
-    entry(".github", previousGithub, "tree"),
-  ]);
-  const current = tree(nextRoot, [
-    entry("scripts", stable, "tree"),
-    ...["config", "packages", "src", "test"].map((path) => entry(path, stable, "tree")),
-    entry("pnpm-lock.yaml", stable),
-    entry(".github", nextGithub, "tree"),
-  ]);
-  const previousActions = tree(previousGithub, [
-    entry("actions", stable, "tree"),
-    entry("workflows", previousWorkflows, "tree"),
-  ]);
-  const currentActions = tree(nextGithub, [
-    entry("actions", stable, "tree"),
-    entry("workflows", nextWorkflows, "tree"),
-  ]);
-  const previousWorkflow = tree(previousWorkflows, [
-    entry(releaseChildSpec(data.request.role).workflow, workflowBlob),
-    entry("shared.yml", sharedBlob),
-    entry("full-release-validation.yml", "8".repeat(40)),
-  ]);
-  const currentWorkflow = tree(nextWorkflows, [
-    entry(releaseChildSpec(data.request.role).workflow, workflowBlob),
-    entry("shared.yml", sharedBlob),
-    entry("full-release-validation.yml", (data.request.role === "normalCi" ? "9" : "8").repeat(40)),
-  ]);
-  const responses: Record<string, unknown> = {
-    ["compare/" + data.request.workflowSha + "..." + next + "?per_page=1"]: {
-      status: "ahead",
-      merge_base_commit: { sha: data.request.workflowSha },
-      // No complete path proof in this fixture: exercise authenticated tree fallback.
-      files: [],
-    },
-    [`git/commits/${data.request.workflowSha}`]: {
-      sha: data.request.workflowSha,
-      tree: { sha: previousRoot },
-    },
-    [`git/commits/${next}`]: { sha: next, tree: { sha: nextRoot } },
-    [`git/trees/${previousRoot}`]: previous,
-    [`git/trees/${nextRoot}`]: current,
-    [`git/trees/${previousGithub}`]: previousActions,
-    [`git/trees/${nextGithub}`]: currentActions,
-    [`git/trees/${previousWorkflows}`]: previousWorkflow,
-    [`git/trees/${nextWorkflows}`]: currentWorkflow,
-  };
-  const github = data.deps.github;
-  data.deps.github = async (endpoint) =>
-    blobResponses[endpoint] ?? responses[endpoint] ?? github(endpoint);
-  data.request.workflowSha = next;
-  return { current, currentActions, currentWorkflow, previousWorkflow, blob };
-}
-
 describe("independent release child reuse", () => {
-  it.each([
-    "normalCi",
-    "productPerformance",
-    "releaseChecksIndependent",
-    "pluginPrereleaseIndependent",
-  ])("reuses %s after combined parent orchestration and policy repairs", async (role) => {
-    const data = await fixture(role);
-    const trees = crossQualificationTrees(data);
-    trees.current.tree.find((entry) => entry.path === "scripts")!.sha = "e".repeat(40);
-    const files = [
-      ".github/workflows/full-release-validation.yml",
-      "scripts/lib/release-validation-waivers.json",
-      "scripts/lib/full-release-child-reuse.mjs",
-      "test/scripts/full-release-child-reuse.test.ts",
-      "docs/reference/full-release-validation/stages.md",
-      "docs/reference/full-release-validation/dispatch.md",
-    ].map((filename) => ({ filename, status: "modified" }));
-    const comparison = { status: "ahead", merge_base_commit: { sha: TOOLING }, files };
+  it("reuses authenticated child evidence across changes to the child workflow and test harness", async () => {
+    const data = await fixture();
+    const request = {
+      ...data.request,
+      workflowSha: "c".repeat(40),
+      policyTargetVersion: "2099.1.1",
+    };
+    const comparison = {
+      status: "ahead",
+      merge_base_commit: { sha: TOOLING },
+      files: [".github/workflows/ci.yml", "scripts/run-vitest.mjs"].map((filename) => ({
+        filename,
+        status: "modified",
+      })),
+    };
     const github = data.deps.github;
     data.deps.github = async (endpoint) =>
-      endpoint.startsWith("compare/") ? comparison : github(endpoint);
-    const selection = await discoverReusableReleaseChild(data.request, data.deps);
-    expect(selection, data.deps.report.mock.calls.flat().join("\n")).not.toBeNull();
-    await expect(
-      validateReusableReleaseChild(selection, data.request, data.deps),
-    ).resolves.toMatchObject({
-      receipt: { workflowSha: TOOLING, targetSha: TARGET },
+      endpoint === "compare/" + TOOLING + "..." + request.workflowSha + "?per_page=1"
+        ? comparison
+        : github(endpoint);
+
+    const selection = await discoverReusableReleaseChild(request, data.deps);
+    expect(selection, data.deps.report.mock.calls.flat().join("\n")).toMatchObject({
+      workflowSha: TOOLING,
+      runId: "101",
+      receiptSha256: data.receipt.sha256,
     });
-    for (const filename of [
-      "scripts/run-vitest.mjs",
-      ".github/workflows/ci.yml",
-      "pnpm-lock.yaml",
-      "src/index.ts",
-    ]) {
-      files.push({ filename, status: "modified" });
-      await expect(
-        validateReusableReleaseChild(selection, data.request, data.deps),
-      ).rejects.toThrow("workload closure changed");
-      files.pop();
-    }
-    files[0]!.status = "renamed";
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      "workload closure changed",
-    );
-    files[0]!.status = "modified";
+    await expect(
+      validateReusableReleaseChild(selection, request, data.deps),
+    ).resolves.toMatchObject({
+      receipt: data.receipt,
+    });
+    await expect(
+      validateReusableReleaseChild(
+        { ...selection, receiptSha256: "0".repeat(64) },
+        request,
+        data.deps,
+      ),
+    ).rejects.toThrow("receipt digest changed");
+
     comparison.status = "diverged";
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      "workload closure changed",
+    await expect(validateReusableReleaseChild(selection, request, data.deps)).rejects.toThrow(
+      "workflow SHA is not a main ancestor or the candidate SHA",
     );
-    comparison.status = "ahead";
-    // The GitHub compare API caps inventories at 300 files; never assume completeness at the cap.
-    while (files.length < 300) {
-      files.push({ filename: "scripts/lib/full-release-child-reuse.mjs", status: "modified" });
-    }
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      "workload closure changed",
-    );
+    expect(await discoverReusableReleaseChild(request, data.deps)).toBeNull();
   });
 
   it.each(["success", "failure"])(
@@ -384,10 +312,6 @@ describe("independent release child reuse", () => {
       const data = await fixture("normalCi", undefined, TOOLING, 3);
       const version = "2099.1.1";
       const nextQ = "c".repeat(40);
-      const trees = crossQualificationTrees(data);
-      // A real waiver commit changes the scripts tree, while execution is unchanged.
-      trees.current.tree.find((entry) => entry.path === "scripts")!.sha = "e".repeat(40);
-      data.request.workflowSha = TOOLING;
       data.run.conclusion = conclusion;
       data.artifact.expires_at = "2099-01-01T00:00:00Z";
       data.jobs[0]!.name = "a synthetic failing test";
@@ -493,7 +417,7 @@ describe("independent release child reuse", () => {
         );
         writeFileSync(
           join(directory, "gh"),
-          `#!${process.execPath}
+          `#!${testNodeExecPath}
 const fs = require("node:fs");
 const endpoint = process.argv[3].replace("repos/openclaw/openclaw/", "");
 if (endpoint === "actions/artifacts/301/zip") process.stdout.write(fs.readFileSync(__dirname + "/receipt.zip"));
@@ -508,7 +432,7 @@ else {
         chmodSync(join(directory, "gh"), 0o755);
         const outputPath = join(directory, "output");
         const cli = spawnSync(
-          process.execPath,
+          testNodeExecPath,
           [
             "scripts/find-reusable-release-child.mjs",
             "ci.yml",
@@ -541,25 +465,6 @@ else {
         await expect(
           validateReusableReleaseChild(selected, request, {
             ...deps,
-            github: async (endpoint) =>
-              endpoint === "compare/" + TOOLING + "..." + nextQ + "?per_page=1"
-                ? {
-                    status: "ahead",
-                    merge_base_commit: { sha: TOOLING },
-                    files: [
-                      {
-                        filename: "scripts/lib/release-validation-waivers.json",
-                        status: "modified",
-                      },
-                      { filename: "scripts/changed-execution.mjs", status: "modified" },
-                    ],
-                  }
-                : deps.github(endpoint),
-          }),
-        ).rejects.toThrow("workload closure changed");
-        await expect(
-          validateReusableReleaseChild(selected, request, {
-            ...deps,
             getJobLog: async () => "##[error]artifact integrity failed",
           }),
         ).rejects.toThrow("unwaived failure");
@@ -568,9 +473,9 @@ else {
       }
     },
   );
-  it("retains original C-owned child identity across a parent-only Q repair", async () => {
+  it("retains original C-owned child identity and exact inputs across a Q change", async () => {
     const data = await fixture("normalCi", undefined, TARGET);
-    crossQualificationTrees(data);
+    data.request.workflowSha = "c".repeat(40);
     const selection = await discoverReusableReleaseChild(data.request, data.deps);
     expect(selection).toMatchObject({
       workflowSha: TARGET,
@@ -582,7 +487,6 @@ else {
     ).resolves.toMatchObject({
       receipt: { workflowSha: TARGET, targetSha: TARGET },
     });
-    // Equivalence does not allow changing the target or normalized child inputs.
     await expect(
       validateReusableReleaseChild(selection, { ...data.request, targetSha: TOOLING }, data.deps),
     ).rejects.toThrow("selection identity");
@@ -593,120 +497,6 @@ else {
         data.deps,
       ),
     ).rejects.toThrow("selection identity");
-  });
-
-  it.each([
-    "scripts",
-    "config",
-    "packages",
-    "src",
-    "test",
-    "dependencies",
-    "actions",
-    "child workflow",
-    "transitive workflow",
-    "truncated inventory",
-    "wrong tree identity",
-  ])("invalidates cross-Q evidence when %s changes", async (changed) => {
-    const data = await fixture("normalCi", undefined, TARGET);
-    const trees = crossQualificationTrees(data);
-    const selection = await discoverReusableReleaseChild(data.request, data.deps);
-    expect(selection).not.toBeNull();
-    if (changed === "truncated inventory") {
-      trees.current.truncated = true;
-    } else if (changed === "wrong tree identity") {
-      trees.current.sha = "e".repeat(40);
-    } else {
-      const entries =
-        changed === "actions"
-          ? trees.currentActions.tree
-          : ["child workflow", "transitive workflow"].includes(changed)
-            ? trees.currentWorkflow.tree
-            : trees.current.tree;
-      const path =
-        changed === "dependencies"
-          ? "pnpm-lock.yaml"
-          : changed === "transitive workflow"
-            ? "shared.yml"
-            : changed === "child workflow"
-              ? "ci.yml"
-              : changed;
-      entries.find((entry) => entry.path === path)!.sha = [
-        "child workflow",
-        "transitive workflow",
-      ].includes(changed)
-        ? trees.blob("jobs:\n  changed:\n    runs-on: ubuntu-latest\n")
-        : "d".repeat(40);
-    }
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      ["truncated inventory", "wrong tree identity"].includes(changed)
-        ? "incomplete or invalid"
-        : "workload closure changed",
-    );
-    expect(await discoverReusableReleaseChild(data.request, data.deps)).toBeNull();
-  });
-  it("invalidates script-dispatched workflow changes without guessing script dependencies", async () => {
-    const data = await fixture("releaseChecksIndependent", undefined, TARGET);
-    const trees = crossQualificationTrees(data);
-    const descendant = {
-      path: "qa-telegram.yml",
-      sha: "e".repeat(40),
-      type: "blob",
-      mode: "100644",
-    };
-    trees.previousWorkflow.tree.push(descendant);
-    trees.currentWorkflow.tree.push({ ...descendant });
-    const selection = await discoverReusableReleaseChild(data.request, data.deps);
-    expect(selection).not.toBeNull();
-    trees.currentWorkflow.tree.find((entry) => entry.path === descendant.path)!.sha = "f".repeat(
-      40,
-    );
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      "workload closure changed",
-    );
-    expect(await discoverReusableReleaseChild(data.request, data.deps)).toBeNull();
-  });
-
-  it("ignores unrelated Q product and workflow changes but fails closed on unknown dependencies", async () => {
-    const data = await fixture("normalCi", undefined, TARGET);
-    const trees = crossQualificationTrees(data);
-    trees.current.tree.push({ path: "apps", sha: "e".repeat(40), type: "tree", mode: "040000" });
-    trees.currentWorkflow.tree.push({
-      path: "other.yml",
-      sha: "f".repeat(40),
-      type: "blob",
-      mode: "100644",
-    });
-    const selection = await discoverReusableReleaseChild(data.request, data.deps);
-    expect(selection).not.toBeNull();
-    trees.currentWorkflow.tree.find((entry) => entry.path === "ci.yml")!.sha = trees.blob(
-      "jobs:\n  checks:\n    uses: *unresolved\n",
-    );
-    await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
-      "unsupported reusable workflow reference",
-    );
-  });
-
-  it.each([
-    "normalCi",
-    "pluginPrereleaseIndependent",
-    "releaseChecksIndependent",
-    "productPerformance",
-    "npmTelegram",
-  ])("recognizes the real %s workflow closure", async (role) => {
-    const data = await fixture(role, undefined, TARGET);
-    const trees = crossQualificationTrees(data);
-    const workflows = readdirSync(".github/workflows")
-      .filter((name) => /\.ya?ml$/u.test(name))
-      .map((name) => ({
-        path: name,
-        sha: trees.blob(readFileSync(join(".github/workflows", name), "utf8")),
-        type: "blob",
-        mode: "100644",
-      }));
-    trees.currentWorkflow.tree = workflows;
-    trees.previousWorkflow.tree = workflows;
-    expect(await discoverReusableReleaseChild(data.request, data.deps)).not.toBeNull();
   });
 
   it("reuses a Q-policy-waived receipt through the default log reader", async () => {
@@ -761,7 +551,7 @@ else {
     const gh = join(root, "gh");
     writeFileSync(
       gh,
-      `#!${process.execPath}
+      `#!${testNodeExecPath}
 if (process.argv.slice(2).join(" ") !== "api repos/openclaw/openclaw/actions/jobs/2/logs --allow-escape-sequences") process.exit(2);
 process.stdout.write("##[error]checks-node-core-test-nondist-shard finished with failure (selected=true)");
 `,
@@ -850,6 +640,288 @@ process.stdout.write("##[error]checks-node-core-test-nondist-shard finished with
       ),
     ).rejects.toThrow();
   });
+  it("reads twelve complete inventories four at a time within the shared deadline", async () => {
+    const data = await fixture("normalCi", undefined, TOOLING, 261, 12);
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    vi.useFakeTimers();
+    const started = Date.now();
+    // Thirteen reads per attempt exceed 120s serially; skew also exercises out-of-order completion.
+    let active = 0;
+    let peak = 0;
+    const reads = new Map<number, string[]>();
+    const completed: number[] = [];
+    const github = async (endpoint: string) => {
+      const match = /attempts\/(\d+)\/jobs\?(.*)$/u.exec(endpoint);
+      if (!match) {
+        return data.deps.github(endpoint);
+      }
+      const attempt = Number(match[1]);
+      const pages = reads.get(attempt) ?? [];
+      reads.set(attempt, pages);
+      pages.push(match[2]!);
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 2_000 + (4 - (attempt % 4)) * 100);
+        });
+        if (/per_page=(100|50)&page=2$/u.test(endpoint)) {
+          throw new Error("gh: Server Error (HTTP 502)");
+        }
+        if (endpoint.endsWith("per_page=30&page=9")) {
+          completed.push(attempt);
+        }
+        return await data.deps.github(endpoint);
+      } finally {
+        active -= 1;
+      }
+    };
+    const verification = validateReusableReleaseChild(selection, data.request, {
+      ...data.deps,
+      github,
+      deadlineMs: started + 120_000,
+    });
+    const checked = expect(verification).resolves.toMatchObject({ receipt: data.receipt });
+    await vi.runAllTimersAsync();
+    await checked;
+    expect(peak).toBe(4);
+    expect(active).toBe(0);
+    expect(Date.now() - started).toBeLessThan(120_000);
+    expect(completed).toHaveLength(12);
+    expect(completed.slice(0, 4)).toEqual([3, 2, 1, 4]);
+    expect([...reads.keys()]).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));
+    for (const pages of reads.values()) {
+      expect(pages).toEqual([
+        "per_page=100&page=1",
+        "per_page=100&page=2",
+        "per_page=50&page=1",
+        "per_page=50&page=2",
+        ...Array.from({ length: 9 }, (_, index) => `per_page=30&page=${index + 1}`),
+      ]);
+    }
+  });
+
+  it("settles started inventories after failure without claiming more attempts", async () => {
+    const data = await fixture("normalCi", undefined, TOOLING, 2, 12);
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    data.reads.length = 0;
+    vi.useFakeTimers();
+    let active = 0;
+    let settled = false;
+    const started: number[] = [];
+    const github = async (endpoint: string) => {
+      const match = /attempts\/(\d+)\/jobs\?/u.exec(endpoint);
+      if (!match) {
+        return data.deps.github(endpoint);
+      }
+      const attempt = Number(match[1]);
+      started.push(attempt);
+      active += 1;
+      try {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, attempt === 1 ? 1_000 : 2_000);
+        });
+        if (attempt === 1) {
+          throw new Error("gh: Forbidden (HTTP 403)");
+        }
+        return await data.deps.github(endpoint);
+      } finally {
+        active -= 1;
+      }
+    };
+    const verification = validateReusableReleaseChild(selection, data.request, {
+      ...data.deps,
+      github,
+    }).finally(() => {
+      settled = true;
+    });
+    const checked = expect(verification).rejects.toThrow("HTTP 403");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    expect(active).toBe(3);
+    await vi.runAllTimersAsync();
+    await checked;
+    expect(active).toBe(0);
+    expect(started).toEqual([1, 2, 3, 4]);
+    expect(data.reads).not.toContain("actions/runs/77/attempts/1");
+    expect(data.reads.filter((endpoint) => endpoint === "actions/runs/101")).toHaveLength(1);
+  });
+
+  it.each([
+    { status: 502, failures: 1 },
+    { status: 502, failures: 4 },
+    { status: 403, failures: 1 },
+  ])(
+    "bounds metadata HTTP $status retries after $failures failures",
+    async ({ status, failures }) => {
+      const data = await fixture();
+      const selection = await discoverReusableReleaseChild(data.request, data.deps);
+      vi.useFakeTimers();
+      const started = Date.now();
+      let reads = 0;
+      const github = async (endpoint: string) => {
+        if (endpoint === "actions/runs/101" && reads++ < failures) {
+          throw Object.assign(new Error("private CLI output"), {
+            stderr: `gh: Server Error (HTTP ${status}) private response body`,
+          });
+        }
+        return data.deps.github(endpoint);
+      };
+      const verification = validateReusableReleaseChild(selection, data.request, {
+        ...data.deps,
+        github,
+      });
+      const succeeds = status === 502 && failures === 1;
+      const checked = succeeds
+        ? expect(verification).resolves.toMatchObject({ receipt: { jobs: data.receipt.jobs } })
+        : expect(verification).rejects.toMatchObject({
+            message: `Full release child evidence API GET repos/openclaw/openclaw/actions/runs/101 failed (HTTP ${status}); reason=unclassified`,
+          });
+      await vi.runAllTimersAsync();
+      await checked;
+      expect(reads).toBe(succeeds ? 3 : failures);
+      expect(Date.now() - started).toBe(status === 403 ? 0 : failures === 4 ? 14_000 : 2_000);
+    },
+  );
+
+  it("keeps job fallback and retry backoff within the default two-minute deadline", async () => {
+    const data = await fixture("normalCi", undefined, TOOLING, 261);
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    vi.useFakeTimers();
+    const started = Date.now();
+    const jobReads: string[] = [];
+    const github = async (endpoint: string) => {
+      if (endpoint.includes("/jobs?")) {
+        jobReads.push(endpoint);
+        if (!endpoint.includes("per_page=100&page=1")) {
+          vi.setSystemTime(started + 119_000);
+          throw new Error("gh: Server Error (HTTP 502)");
+        }
+      }
+      return data.deps.github(endpoint);
+    };
+    await expect(
+      validateReusableReleaseChild(selection, data.request, {
+        ...data.deps,
+        github,
+      }),
+    ).rejects.toThrow(/API GET .*per_page=30&page=1 exceeded its time budget/);
+    expect(jobReads).toEqual([
+      "actions/runs/101/attempts/1/jobs?per_page=100&page=1",
+      "actions/runs/101/attempts/1/jobs?per_page=100&page=2",
+      "actions/runs/101/attempts/1/jobs?per_page=50&page=1",
+      "actions/runs/101/attempts/1/jobs?per_page=30&page=1",
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([502, 403, "header"])(
+    "handles HTTP %s at the child job listing boundary",
+    async (status) => {
+      const data = await fixture("normalCi", undefined, TOOLING, 261);
+      const selection = await discoverReusableReleaseChild(data.request, data.deps);
+      const jobReads: string[] = [];
+      const github = async (endpoint: string) => {
+        if (!endpoint.includes("/jobs?")) {
+          return data.deps.github(endpoint);
+        }
+        jobReads.push(endpoint);
+        if (status === 403 || endpoint.includes("per_page=100&page=2")) {
+          throw status === "header"
+            ? Object.assign(new Error("gh failed"), { stdout: "HTTP/2 502\nprivate response body" })
+            : new Error(`gh: Server Error (HTTP ${status})`);
+        }
+        return data.deps.github(endpoint);
+      };
+      const verified = validateReusableReleaseChild(selection, data.request, {
+        ...data.deps,
+        github,
+      });
+      if (status !== 403) {
+        await expect(verified).resolves.toMatchObject({ receipt: { jobs: data.receipt.jobs } });
+        expect(jobReads).toEqual([
+          "actions/runs/101/attempts/1/jobs?per_page=100&page=1",
+          "actions/runs/101/attempts/1/jobs?per_page=100&page=2",
+          ...Array.from(
+            { length: 6 },
+            (_, index) => `actions/runs/101/attempts/1/jobs?per_page=50&page=${index + 1}`,
+          ),
+        ]);
+      } else {
+        await expect(verified).rejects.toThrow("HTTP 403");
+        expect(jobReads).toHaveLength(1);
+      }
+    },
+  );
+
+  it("replays a pinned parent origin but rejects changed origins and child attempts", async () => {
+    const data = await fixture("normalCi", undefined, TOOLING, 261);
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    const { downloadArchive, ...deps } = data.deps;
+    const { archiveBytes } = await downloadArchive();
+    let zipReads = 0;
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      if ((input instanceof Request ? input.url : input.toString()).endsWith("/zip")) {
+        zipReads += 1;
+        return new Response(Uint8Array.from(archiveBytes));
+      }
+      return Response.json(data.artifact);
+    });
+    // The source parent retried after dispatch; its original attempt is still exact.
+    const currentParent = { ...data.parent, run_attempt: 2 };
+    let jobReads = 0;
+    const github = async (endpoint: string) => {
+      if (endpoint.includes("/jobs?")) {
+        jobReads += 1;
+        if (endpoint.includes("per_page=100&page=2")) {
+          throw new Error("gh: Server Error (HTTP 502)");
+        }
+      }
+      return endpoint === "actions/runs/77" ? currentParent : deps.github(endpoint);
+    };
+    const writer = createReleaseEvidenceReplay(data.request);
+    await validateReusableReleaseChild(selection, data.request, {
+      ...deps,
+      github,
+      token: "synthetic",
+      immutableReads: writer,
+    });
+    expect(zipReads).toBe(1);
+    const payload = JSON.parse(writer.serialize());
+    const acquiredJobReads = jobReads;
+    const replay = createReleaseEvidenceReplay(data.request, payload);
+    await validateReusableReleaseChild(selection, data.request, {
+      ...deps,
+      github,
+      token: "synthetic",
+      immutableReads: replay,
+    });
+    expect(zipReads).toBe(1);
+    expect(jobReads).toBe(acquiredJobReads);
+    expect(
+      payload.entries.some(([route]: [string]) => route === "actions/runs/77/attempts/1"),
+    ).toBe(false);
+    data.parent.run_attempt = 2;
+    await expect(
+      validateReusableReleaseChild(selection, data.request, {
+        ...deps,
+        github,
+        token: "synthetic",
+        immutableReads: createReleaseEvidenceReplay(data.request, payload),
+      }),
+    ).rejects.toThrow(/source parent origin/);
+    data.parent.run_attempt = 1;
+    data.run.run_attempt = 2;
+    await expect(
+      validateReusableReleaseChild(selection, data.request, {
+        ...deps,
+        github,
+        token: "synthetic",
+        immutableReads: createReleaseEvidenceReplay(data.request, payload),
+      }),
+    ).rejects.toThrow();
+  });
+
   it("accepts candidate-owned evidence outside main ancestry", async () => {
     const data = await fixture("normalCi", undefined, TARGET);
     const workflowRef = `release-ci/${TARGET.slice(0, 12)}-123`;
@@ -896,22 +968,15 @@ process.stdout.write("##[error]checks-node-core-test-nondist-shard finished with
     async ({ workflowSha, reason }) => {
       const data = await fixture();
       const selection = await discoverReusableReleaseChild(data.request, data.deps);
-      data.request.workflowSha = workflowSha;
-      const github = data.deps.github;
-      data.deps.github = async (endpoint) => {
-        if (endpoint.startsWith("git/commits/") || endpoint.startsWith("compare/")) {
-          throw new Error("Full release child evidence API GET: commit unavailable");
-        }
-        return github(endpoint);
-      };
-      await expect(
-        validateReusableReleaseChild(selection, data.request, data.deps),
-      ).rejects.toThrow(reason);
+      const request = { ...data.request, workflowSha, policyTargetVersion: "2099.1.1" };
+      await expect(validateReusableReleaseChild(selection, request, data.deps)).rejects.toThrow(
+        reason,
+      );
       if (!workflowSha) {
-        await expect(discoverReusableReleaseChild(data.request, data.deps)).rejects.toThrow(reason);
+        await expect(discoverReusableReleaseChild(request, data.deps)).rejects.toThrow(reason);
         return;
       }
-      expect(await discoverReusableReleaseChild(data.request, data.deps)).toBeNull();
+      expect(await discoverReusableReleaseChild(request, data.deps)).toBeNull();
       expect(data.deps.report).toHaveBeenCalledWith(
         expect.stringContaining(
           `run 101 ${data.run.display_title}: rejected: Full release child evidence API GET`,
@@ -1126,16 +1191,51 @@ process.stdout.write("##[error]checks-node-core-test-nondist-shard finished with
     ).toBeNull();
   });
 
+  it.each([
+    ["API rate limit exceeded for private-account", "primary-rate-limit"],
+    ["You have exceeded a secondary rate limit", "secondary-rate-limit"],
+    ["Resource not accessible by integration", "permission"],
+    ["private unexpected response", "unclassified"],
+  ])("classifies a failed gh read without exposing its response: %s", async (message, reason) => {
+    const data = await fixture();
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    const root = tempDirs.make("frv-child-gh-failure-");
+    // The fixture is a Node CommonJS executable, regardless of the test runner.
+    writeFileSync(join(root, "package.json"), '{"type":"commonjs"}\n');
+    const calls = join(root, "calls.txt");
+    const gh = join(root, "gh");
+    writeFileSync(
+      gh,
+      `#!${testNodeExecPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(" ") + "\\n");
+process.stdout.write(${JSON.stringify(JSON.stringify({ message, privateData: "secret-response" }))});
+process.stderr.write("gh: Forbidden (HTTP 403)");
+process.exit(1);
+`,
+    );
+    chmodSync(gh, 0o755);
+    vi.stubEnv("PATH", `${root}${delimiter}${process.env.PATH ?? ""}`);
+    const { github: _github, ...transport } = data.deps;
+    await expect(
+      validateReusableReleaseChild(selection, data.request, transport),
+    ).rejects.toMatchObject({
+      message: `Full release child evidence API GET repos/openclaw/openclaw/actions/runs/101 failed (HTTP 403); reason=${reason}`,
+    });
+    expect(readFileSync(calls, "utf8")).toBe("api repos/openclaw/openclaw/actions/runs/101\n");
+  });
+
   it("reads binary archives through configured gh auth and rejects failed transfers", async () => {
     const data = await fixture();
     const selection = await discoverReusableReleaseChild(data.request, data.deps);
     const root = tempDirs.make("frv-child-gh-archive-");
+    writeFileSync(join(root, "package.json"), '{"type":"commonjs"}\n');
     const archivePath = join(root, "receipt.zip");
     writeFileSync(archivePath, (await data.deps.downloadArchive()).archiveBytes);
     const gh = join(root, "gh");
     writeFileSync(
       gh,
-      `#!${process.execPath}
+      `#!${testNodeExecPath}
 const fs = require("node:fs");
 if (process.argv.slice(2).join(" ") !== "api repos/openclaw/openclaw/actions/artifacts/301/zip") process.exit(2);
 process.stdout.write(fs.readFileSync(${JSON.stringify(archivePath)}));
@@ -1149,7 +1249,7 @@ process.stdout.write(fs.readFileSync(${JSON.stringify(archivePath)}));
       token: "",
     });
     expect(verified.receipt.sha256).toBe(data.receipt.sha256);
-    writeFileSync(gh, `#!${process.execPath}\nprocess.exit(1);\n`);
+    writeFileSync(gh, `#!${testNodeExecPath}\nprocess.exit(1);\n`);
     await expect(
       validateReusableReleaseChild(selection, data.request, { ...transport, token: "" }),
     ).rejects.toThrow("Command failed");

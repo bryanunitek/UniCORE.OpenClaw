@@ -1,9 +1,13 @@
 import { getPreparedModelRuntimeStartupStatus } from "../../agents/prepared-model-runtime.startup-status.js";
 import type { ChannelAccountSnapshot } from "../../channels/plugins/types.public.js";
-import { prepareChildRuntimeViability } from "../../infra/child-runtime-viability.js";
+import {
+  prepareChildRuntimeViability,
+  type ChildRuntimeViability,
+} from "../../infra/child-runtime-viability.js";
 import { formatErrorMessage as formatError } from "../../infra/errors.js";
 import { readGatewayMaintenanceWork } from "../../infra/gateway-active-work.js";
 import { getGatewayRecentCrashes } from "../../infra/gateway-crash.js";
+import { settleCurrentReadPreparations } from "../../shared/current-read-authority.js";
 import { prepareStatusSummary } from "../../status/summary.js";
 import { buildContextEngineHealthSummary } from "../health/context-engine.js";
 import { buildDeliveryQueueHealthSummary } from "../health/delivery-queue.js";
@@ -14,11 +18,16 @@ import { HEALTH_REFRESH_INTERVAL_MS } from "../server-constants.js";
 import type { GatewayShutdownStatus } from "../server-public.js";
 import { shouldScheduleBackgroundHealthRefresh } from "../server/health-refresh-admission.js";
 import { readGatewayProcessVitals, readGatewayWorkerPoolFacts } from "../server/process-vitals.js";
+import { readGatewayResourceDiagnostics } from "../server/resource-diagnostics.js";
 import { getSessionRowProjection } from "../session-row-projection-access.js";
 import { respondUnavailableOnThrow } from "./response.js";
 import type { GatewayRequestHandlers } from "./types.js";
 
 const ADMIN_SCOPE = "operator.admin";
+
+function formatPublishedChildRuntime(viability: ChildRuntimeViability, includeSensitive: boolean) {
+  return includeSensitive ? viability : { execPath: "[redacted]", available: viability.available };
+}
 
 function cachedLifecycleDiffersFromRuntime(
   cached: ChannelHealthSummary | undefined,
@@ -85,8 +94,10 @@ export const healthHandlers: GatewayRequestHandlers = {
         ...cachedState
       } = cached;
       // The queue owner reuses health facts until a write receipt or claim expiry invalidates them.
-      const deliveryQueues = await buildDeliveryQueueHealthSummary();
-      const contextEngines = await buildContextEngineHealthSummary();
+      const [deliveryQueues, contextEngines] = await settleCurrentReadPreparations([
+        buildDeliveryQueueHealthSummary(),
+        buildContextEngineHealthSummary(),
+      ] as const);
       const childRuntime = await prepareChildRuntimeViability();
       const viability = childRuntime.publish();
       // A reset sampler has no current window; never revive the cached reading.
@@ -105,7 +116,10 @@ export const healthHandlers: GatewayRequestHandlers = {
             ? { configReload: { hotReloadStatus: configReloadHotReloadStatus } }
             : {}),
           // Live check. The cache must not keep a path that disappeared after it was stored.
-          childRuntime: viability,
+          childRuntime: formatPublishedChildRuntime(
+            viability,
+            client?.connect.scopes?.includes(ADMIN_SCOPE) ?? false,
+          ),
           recentCrashes: getGatewayRecentCrashes(),
         },
         undefined,
@@ -128,7 +142,10 @@ export const healthHandlers: GatewayRequestHandlers = {
           ...snap,
           coreReady: context.getReadiness?.(viability).coreReady,
           modelRuntime: getPreparedModelRuntimeStartupStatus(),
-          childRuntime: viability,
+          childRuntime: formatPublishedChildRuntime(
+            viability,
+            client?.connect.scopes?.includes(ADMIN_SCOPE) ?? false,
+          ),
           recentCrashes: getGatewayRecentCrashes(),
         },
         undefined,
@@ -137,9 +154,10 @@ export const healthHandlers: GatewayRequestHandlers = {
   },
   status: async ({ respond, client, params, context }) => {
     const scopes = client?.connect.scopes ?? [];
+    const includeSensitive = scopes.includes(ADMIN_SCOPE);
     const hostDesktopStatus = await context.hostDesktopService?.status();
     const prepared = await prepareStatusSummary({
-      includeSensitive: scopes.includes(ADMIN_SCOPE),
+      includeSensitive,
       includeChannelSummary: params.includeChannelSummary !== false,
       includeCliProjection: params.includeCliProjection === true,
       sessionRowProjection: getSessionRowProjection(context),
@@ -167,9 +185,13 @@ export const healthHandlers: GatewayRequestHandlers = {
         modelRuntime: getPreparedModelRuntimeStartupStatus(),
         ...readGatewayProcessVitals(context.getEventLoopHealth),
         workerPools,
+        resources: readGatewayResourceDiagnostics(),
         pid: process.pid,
         shutdownBudget: shutdownStatus,
-        childRuntime: childRuntime.publish(),
+        childRuntime: formatPublishedChildRuntime(
+          childRuntime.publish(),
+          client?.connect.scopes?.includes(ADMIN_SCOPE) ?? false,
+        ),
         recentCrashes: getGatewayRecentCrashes(),
         pluginReload: context.getPluginReloadStatus?.(),
       },

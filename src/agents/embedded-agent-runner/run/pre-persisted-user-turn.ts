@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { isPendingBackgroundResultMessage } from "../../../../packages/agent-core/src/harness/session/background-result-placement.js";
 import type { AgentMessage } from "../../../../packages/agent-core/src/types.js";
 import {
   prepareForeignLiveSessionPendingInputEntries,
@@ -28,20 +29,20 @@ import {
   SessionWorkStartChangedError,
 } from "../../../config/sessions/work-start-error.js";
 import { readOwnNestedToolActivity } from "../../../sessions/nested-tool-activity.js";
-import type {
-  PersistedUserTurnMessage,
-  UserTurnTranscriptRecorder,
-} from "../../../sessions/user-turn-transcript.types.js";
+import type { PersistedUserTurnMessage } from "../../../sessions/user-turn-input.types.js";
+import type { UserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.types.js";
 import { MODEL_FALLBACK_NOTICE_KIND } from "../../../shared/model-fallback-notice.js";
 import {
   isOpenClawDeliveryMirrorAssistantMessage,
-  SKILL_WORKSHOP_CHANGE_NOTICE_KIND,
+  PLUGIN_NOTICE_KIND,
 } from "../../../shared/transcript-only-openclaw-assistant.js";
+import { sanitizeCompactionReplayMessages } from "../../compaction-replay.js";
 import {
   AGENT_RUN_RESTART_ABORT_ERROR,
   AGENT_RUN_RESTART_ABORT_ERROR_CODE,
 } from "../../run-termination.js";
 import type { AgentSession } from "../../sessions/index.js";
+import { getLatestCompactionEntry } from "../../sessions/session-manager-codec.js";
 import { sessionManagerReloadTranscriptCohort } from "../../sessions/session-manager-core.js";
 import {
   sessionManagerPrepareCurrentTurnReplay,
@@ -80,7 +81,8 @@ function isInterruptedTurnEntry(entry: SessionEntry, runId: string): boolean {
     : undefined;
   // Operational notices do not complete the foreground user turn.
   if (
-    delivery?.kind === SKILL_WORKSHOP_CHANGE_NOTICE_KIND ||
+    isPendingBackgroundResultMessage(message) ||
+    delivery?.kind === PLUGIN_NOTICE_KIND ||
     delivery?.kind === MODEL_FALLBACK_NOTICE_KIND
   ) {
     return true;
@@ -551,6 +553,66 @@ export function reconcilePrePersistedCurrentUserTurn(params: {
   );
 }
 
+const compactedTurnReplayKeyPrefix = (turnKey: string) => `${turnKey}:replay:`;
+
+/**
+ * Compaction can summarize the keyed turn away. The retry then resends it after the kept
+ * tail, so that copy is written there too: the next turn's history keeps the question and
+ * the request this retry sends. The turn key stays on the summarized original row (it is
+ * unique per session); the copy is keyed per compaction, so repeated retries write it once.
+ * Submission replays the copy in place through {@link resolveCurrentUserTurnContextKey}.
+ */
+export async function persistCompactedCurrentUserTurnReplay(params: {
+  activeSession: { agent: { state: { messages: AgentMessage[] } } };
+  sessionManager: Pick<SessionManager, "appendMessageAsync" | "buildSessionContext" | "getBranch">;
+  currentUserTurnMessage: PersistedUserTurnMessage | undefined;
+}): Promise<void> {
+  const { activeSession, sessionManager, currentUserTurnMessage } = params;
+  const turnKey = currentUserTurnMessage?.idempotencyKey;
+  const compaction = turnKey ? getLatestCompactionEntry(sessionManager.getBranch()) : null;
+  if (!turnKey || !compaction) {
+    return;
+  }
+  const replayKey = `${compactedTurnReplayKeyPrefix(turnKey)}${compaction.id}`;
+  const context = sessionManager.buildSessionContext().messages;
+  if (
+    sessionMessagesContainIdempotencyKey(context, turnKey) ||
+    sessionMessagesContainIdempotencyKey(context, replayKey)
+  ) {
+    return;
+  }
+  const replayed: PersistedUserTurnMessage = {
+    ...currentUserTurnMessage,
+    idempotencyKey: replayKey,
+    display: false,
+  };
+  await sessionManager.appendMessageAsync(replayed);
+  activeSession.agent.state.messages = sanitizeCompactionReplayMessages(
+    sessionManager.buildSessionContext().messages,
+  );
+}
+
+/** The key under which the current turn sits in live context: its own row or its replay copy. */
+export function resolveCurrentUserTurnContextKey(
+  messages: readonly AgentMessage[],
+  turnKey: string | undefined,
+): string | undefined {
+  if (!turnKey) {
+    return undefined;
+  }
+  const prefix = compactedTurnReplayKeyPrefix(turnKey);
+  const match = messages.findLast(
+    (message) =>
+      message.role === "user" &&
+      "idempotencyKey" in message &&
+      typeof message.idempotencyKey === "string" &&
+      (message.idempotencyKey === turnKey || message.idempotencyKey.startsWith(prefix)),
+  );
+  return match && "idempotencyKey" in match && typeof match.idempotencyKey === "string"
+    ? match.idempotencyKey
+    : turnKey;
+}
+
 type ForeignPendingUserTurns = {
   ownsEntry: (entryId: string) => boolean;
   omitInput: (messages: AgentMessage[]) => AgentMessage[];
@@ -577,7 +639,7 @@ export async function prepareForeignPendingUserTurns(
   | ((
       activeSession: ForeignPendingUserTurnSession,
       currentUserIdempotencyKey: string | undefined,
-    ) => ForeignPendingUserTurns | undefined)
+    ) => Promise<ForeignPendingUserTurns | undefined>)
   | undefined
 > {
   const target = sessionManager.getSessionTarget();
@@ -598,10 +660,12 @@ export async function prepareForeignPendingUserTurns(
   const entries = new Map<string, string>();
   const adopted = new Set<string>();
   let observing = false;
-  return (activeSession, currentUserIdempotencyKey) => {
+  return async (activeSession, currentUserIdempotencyKey) => {
+    assertPrepared();
+    const liveEntries = await readEntries();
     assertPrepared();
     // Preserve the first sample through transcript reload even if a source finishes meanwhile.
-    for (const [id, key] of readEntries()) {
+    for (const [id, key] of liveEntries) {
       entries.set(id, key);
     }
     if (!entries.size) {

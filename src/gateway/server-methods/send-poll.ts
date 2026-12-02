@@ -22,7 +22,7 @@ import {
 import type { GatewayRequestHandlers } from "./types.js";
 import { assertValidParams } from "./validation.js";
 
-export const sendPollHandler: GatewayRequestHandlers["poll"] = async ({
+export const pollHandler: GatewayRequestHandlers["poll"] = async ({
   params: request,
   respond,
   context,
@@ -34,16 +34,12 @@ export const sendPollHandler: GatewayRequestHandlers["poll"] = async ({
   }
   const messageAuthority = createMessageActionRuntimeAuthority({
     client,
-    context,
-    respond,
     sessionMutationCommitGuard,
     request: { action: "poll", accountId: request.accountId, params: {} },
     authorization: resolveAgentRuntimeMessageActionAuthorization(client),
   });
   const messageActionConfig = resolveAgentRuntimeMessageActionConfig(client);
-  const agentRuntimeAuthority = messageAuthority.agentRuntimeAuthority;
-  const hasAgentRuntimeAuthority = client?.internal?.agentRuntimeIdentity !== undefined;
-  const commitAgentRuntimeAuthority = messageAuthority.assertDirectAdapterHandoff;
+  const assertDirectAdapterHandoff = messageAuthority.assertDirectAdapterHandoff;
   const onPlatformSendDispatch = messageAuthority.onPlatformSendDispatch;
   await withMessageOperationRoute({
     context,
@@ -89,7 +85,7 @@ export const sendPollHandler: GatewayRequestHandlers["poll"] = async ({
       }
       return { cfg, channel, plugin, outbound, sendPoll: outbound.sendPoll };
     },
-    work: async ({ cfg, channel, accountId, idem, dedupeKey, authorize, outbound, sendPoll }) => {
+    work: async ({ cfg, channel, accountId, idem, dedupeKey, outbound, sendPoll, authorize }) => {
       const poll = {
         question: request.question,
         options: request.options,
@@ -115,7 +111,7 @@ export const sendPollHandler: GatewayRequestHandlers["poll"] = async ({
           return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
         }
         await messageAuthority.beforeDeliveryAttempt();
-        commitAgentRuntimeAuthority?.();
+        assertDirectAdapterHandoff?.();
         const result = await sendPoll({
           cfg,
           to: resolvedTarget.to,
@@ -126,15 +122,12 @@ export const sendPollHandler: GatewayRequestHandlers["poll"] = async ({
           isAnonymous: request.isAnonymous,
           gatewayClientScopes: client?.connect?.scopes ?? [],
           onPlatformSendDispatch,
-          assertDirectAdapterHandoff: commitAgentRuntimeAuthority,
+          assertDirectAdapterHandoff,
         });
         const payload = buildGatewayDeliveryPayload({ runId: idem, channel, result });
         return createGatewayInflightSuccess({ context, dedupeKey, payload, channel });
       } catch (err) {
-        return createGatewayInflightFailure(
-          { context, dedupeKey, channel, err },
-          () => !hasAgentRuntimeAuthority || agentRuntimeAuthority.hasActive(),
-        );
+        return createGatewayInflightFailure({ context, dedupeKey, channel, err }, authorize);
       }
     },
   });

@@ -18,6 +18,14 @@ import { gatewayDatabaseWorkerTestFiles } from "./vitest/vitest.gateway-server-p
 import { createGatewayServerVitestConfig } from "./vitest/vitest.gateway-server.config.ts";
 import { createGatewayVitestConfig } from "./vitest/vitest.gateway.config.ts";
 import { createInfraVitestConfig } from "./vitest/vitest.infra.config.ts";
+import { filterUnitConfigTestFiles } from "./vitest/vitest.unit-paths.mjs";
+
+it("assigns publication integration to one canonically sorted native worker lane", () => {
+  const file = "src/node-host/node-worker-publication-merge.test.ts";
+  expect(gatewayDatabaseWorkerTestFiles).toContain(file);
+  expect(filterUnitConfigTestFiles([file])).toEqual([]);
+  expect(gatewayDatabaseWorkerTestFiles).toEqual(gatewayDatabaseWorkerTestFiles.toSorted());
+});
 
 const patternFiles = createPatternFileHelper("gateway-watch-ownership-");
 afterEach(() => patternFiles.cleanup());
@@ -133,7 +141,7 @@ it.each(["src/gateway/config-reload.telegram-policy.test.ts", "src/gateway"])(
     const selected = gatewayProjectFiles([], env);
     expect(selected).toEqual(selectProjects(canonicalGatewayFiles, filters));
     expect(selected["gateway-database-workers"]).toEqual(
-      select(gatewayDatabaseWorkerTestFiles, filters).toSorted(),
+      select(gatewayDatabaseWorkerTestFiles, filters),
     );
     expect(selected["gateway-core"]).toContain("src/gateway/config-reload.telegram-policy.test.ts");
     const workerFiles: string[] = [];
@@ -172,7 +180,7 @@ it.each(
   ].map((filters) => ({ filters })),
 )("preserves canonical project ownership for $filters", ({ filters }) => {
   const canonical = canonicalGatewayFiles;
-  expect(canonical["gateway-database-workers"]).toEqual(gatewayDatabaseWorkerTestFiles.toSorted());
+  expect(canonical["gateway-database-workers"]).toEqual(gatewayDatabaseWorkerTestFiles);
   const expected = selectProjects(canonical, filters);
 
   expect(gatewayProjectFiles(filters)).toEqual(expected);

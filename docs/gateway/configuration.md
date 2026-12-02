@@ -9,7 +9,7 @@ title: "Configuration"
 
 OpenClaw reads an optional <Tooltip tip="JSON5 supports comments and trailing commas">**JSON5**</Tooltip> config from `~/.openclaw/openclaw.json`. If the file is missing, OpenClaw uses safe defaults.
 
-Config writes require the active config path to be a regular file. The configured state directory may be a symlink: OpenClaw resolves its directory for atomic writes while retaining the configured path, and rejects a directory alias that changes during a write. Windows short-name directory paths are resolved to the same write target as their long-name spelling. The `openclaw.json` file itself must not be a symlink when a command writes it. Read-only update planning and recovery capture may follow a provisioned config-file symlink while retaining its path and target identity. If you keep config outside the default state directory, point `OPENCLAW_CONFIG_PATH` directly at the real file.
+Config writes require the active config path to be a regular file. Snapshot reads, including `backup create`, can follow a config-file symlink. The configured state directory may be a symlink: OpenClaw resolves its directory for atomic writes while retaining the configured path, and rejects a directory alias that changes during a write. To write config outside the default state directory, point `OPENCLAW_CONFIG_PATH` directly at the real file.
 
 Common reasons to add a config:
 
@@ -32,6 +32,13 @@ field map and defaults.
 
 ## Minimal config
 
+**Configuration example — do not run in a terminal.** This is a minimal complete
+file for a new setup. Save it as `~/.openclaw/openclaw.json` only if you do not
+already have a config. For an existing setup, merge only the settings you want
+into the matching objects; do not replace the file or remove unrelated settings.
+Use `openclaw config file` in a terminal to find the active path if it differs
+from the default.
+
 ```json5
 // ~/.openclaw/openclaw.json
 {
@@ -44,17 +51,27 @@ field map and defaults.
 
 <Tabs>
   <Tab title="Interactive wizard">
+    **Terminal commands** — run on the machine hosting your Gateway. Use
+    `openclaw onboard` for onboarding or `openclaw configure` to edit selected
+    settings in an existing setup.
+
     ```bash
     openclaw onboard       # full onboarding flow
     openclaw configure     # config wizard
     ```
+
   </Tab>
   <Tab title="CLI (one-liners)">
+    **Terminal commands** — each command reads or changes only the named path
+    in your active config, preserving unrelated settings. Run only the command
+    for the setting you intend to inspect, change, or remove.
+
     ```bash
     openclaw config get agents.defaults.workspace
     openclaw config set agents.defaults.userTimezone "Europe/Vienna"
     openclaw config unset plugins.entries.brave.config.webSearch.apiKey
     ```
+
   </Tab>
   <Tab title="Control UI">
     Open [http://127.0.0.1:18789](http://127.0.0.1:18789) and use the **Config** tab.
@@ -71,7 +88,10 @@ field map and defaults.
     with **Hide advanced** on the divider to collapse them again.
   </Tab>
   <Tab title="Direct edit">
-    Edit `~/.openclaw/openclaw.json` directly. The Gateway watches the file and applies changes automatically (see [hot reload](/gateway/configuration/hot-reload)).
+    Edit `~/.openclaw/openclaw.json` directly, preserving unrelated settings.
+    Configuration examples are JSON5, not terminal commands: merge their keys
+    into the matching existing objects instead of replacing your whole file.
+    The Gateway watches the file and applies changes automatically (see [hot reload](/gateway/configuration/hot-reload)).
   </Tab>
 </Tabs>
 

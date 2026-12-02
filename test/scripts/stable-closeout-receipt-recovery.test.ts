@@ -6,7 +6,7 @@ import { verifyOriginalReceiptQualification } from "../../scripts/full-release-r
 import { evaluateReleasePublishGates } from "../../scripts/lib/release-publish-gates.mts";
 import { validateReleaseRunEvidence } from "../../scripts/release-ci-summary.mjs";
 import { candidatePublicationFixture } from "./candidate-publication.test-support.js";
-import { recoveryConsumptionFixture } from "./receipt-recovery.test-support.js";
+import { recoveryConsumptionFixture } from "./release-evidence-consumption.test-support.js";
 
 const workflow = parse(readFileSync(".github/workflows/openclaw-stable-main-closeout.yml", "utf8"));
 const step = workflow.jobs.verify.steps.find(
@@ -35,11 +35,7 @@ afterEach(() => {
 
 it("accepts authenticated stable recovery at the workflow evidence gate without changing receipts", async () => {
   const f = recoveryConsumptionFixture(
-    candidatePublicationFixture({
-      releaseProfile: "stable",
-      candidateVersion: "2026.8.28",
-      qualificationSha: "d".repeat(40),
-    }),
+    candidatePublicationFixture({ releaseProfile: "stable", qualificationSha: "d".repeat(40) }),
   );
   f.runs.get(f.direct.runId)!.conclusion = "failure";
   const original = await verifyOriginalReceiptQualification(f.recovery, { client: f.client });
@@ -48,17 +44,7 @@ it("accepts authenticated stable recovery at the workflow evidence gate without 
   const run = () =>
     verify(
       (path: string) => JSON.stringify(path === "run" ? f.run : f.manifest),
-      (
-        options: Parameters<typeof validateReleaseRunEvidence>[0],
-        client: Parameters<typeof validateReleaseRunEvidence>[1],
-      ) =>
-        validateReleaseRunEvidence(
-          {
-            ...options,
-            verifierSourceContent: readFileSync("scripts/release-ci-summary.mjs", "utf8"),
-          },
-          client,
-        ),
+      validateReleaseRunEvidence,
       () => f.client,
       {
         argv: ["node", "-", "run", "manifest"],
@@ -99,17 +85,7 @@ it("preserves strict legacy run identity and immutable attempt checks", async ()
   const verifyRun = () =>
     verify(
       (path: string) => JSON.stringify(path === "run" ? run : {}),
-      (
-        options: Parameters<typeof validateReleaseRunEvidence>[0],
-        client: Parameters<typeof validateReleaseRunEvidence>[1],
-      ) =>
-        validateReleaseRunEvidence(
-          {
-            ...options,
-            verifierSourceContent: readFileSync("scripts/release-ci-summary.mjs", "utf8"),
-          },
-          client,
-        ),
+      validateReleaseRunEvidence,
       () => {
         throw new Error("legacy closeout must not require retained Actions artifacts");
       },

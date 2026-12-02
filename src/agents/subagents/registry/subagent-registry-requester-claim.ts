@@ -5,10 +5,7 @@ import {
   retireAcceptedSessionSpawnCompletionForRun,
 } from "../../accepted-session-spawn.js";
 import type { OperationalRunInstanceRef } from "../../admitted-run-context.js";
-import {
-  captureGatewayToolCallerAssertion,
-  getGatewayToolCallerIdentity,
-} from "../../tools/gateway-caller-context.js";
+import { getGatewayToolCallerIdentity } from "../../tools/gateway-caller-context.js";
 import { getSubagentRunsForRequesterSession, subagentRuns } from "./subagent-registry-memory.js";
 import { mutateSubagentRuns } from "./subagent-registry-persistence.js";
 import { resumeSubagentRun, settleRequesterAfterSessionSpawns } from "./subagent-registry.js";
@@ -20,9 +17,7 @@ export async function acknowledgeSubagentResultForRequesterTurn(params: {
   requesterSessionKey: string;
   requesterAgentId: string;
   requesterTurnRunId: string;
-  assertCurrent?: () => void;
 }): Promise<void> {
-  const assertCurrent = captureGatewayToolCallerAssertion();
   const instance = getGatewayToolCallerIdentity()?.operationalRunInstance;
   const accepted = await mutateSubagentRuns(
     [params.runId],
@@ -56,13 +51,7 @@ export async function acknowledgeSubagentResultForRequesterTurn(params: {
         postimages: new Map([[entry.runId, next]]),
       };
     },
-    {
-      runs: subagentRuns,
-      assertCurrent: () => {
-        assertCurrent?.();
-        params.assertCurrent?.();
-      },
-    },
+    { runs: subagentRuns },
   );
   if (instance) {
     retireAcceptedSessionSpawnCompletionForRun(instance, accepted.receipt);
@@ -89,8 +78,8 @@ export async function reconcileRequesterTurnClaimForRun(params: {
         entry.requesterTurnRunId === requesterTurnRunId &&
         entry.expectsCompletionMessage === true,
     );
-  const entries = ownedEntries();
-  const acceptedEntry = entries.find((entry) => entry.runId === params.runId);
+  const owned = ownedEntries();
+  const acceptedEntry = owned.find((entry) => entry.runId === params.runId);
   if (!acceptedEntry) {
     return false;
   }
@@ -105,11 +94,11 @@ export async function reconcileRequesterTurnClaimForRun(params: {
   if (getActiveAgentRunDelegatedAuthority(params.requesterRunInstance)) {
     return true;
   }
+  const entries = subagentRuns.selectCompletionAuthorityBatch(owned, acceptedEntry);
   return subagentRuns.runWithCompletionBatchAuthority(entries, async () => {
     const custody = await captureOperatorToolGatewayContinuationContext();
-    const assertCurrent = custody?.assertCurrent ?? captureGatewayToolCallerAssertion();
     try {
-      const current = ownedEntries();
+      const current = subagentRuns.selectCompletionAuthorityBatch(ownedEntries(), acceptedEntry);
       if (!current.includes(acceptedEntry)) {
         return false;
       }
@@ -125,9 +114,9 @@ export async function reconcileRequesterTurnClaimForRun(params: {
               childSessionKey: entry.childSessionKey,
               expectsCompletionMessage: true,
             })),
-            assertCurrent: () => assertCurrent?.(),
+            assertCurrent: () => custody?.assertCurrent(),
           });
-        return custody ? custody.run(settle) : settle();
+        return custody ? custody.runWithRequester(settle, params.requesterAgentId) : settle();
       });
     } finally {
       custody?.release();

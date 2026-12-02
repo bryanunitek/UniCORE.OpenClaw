@@ -13,7 +13,7 @@ import { looksLikeLocalInstallSpec } from "../infra/install-spec.js";
 import { resolveUserPath } from "../utils.js";
 import { findBundledPluginSource, type BundledPluginSource } from "./bundled-sources.js";
 import { isBundledPluginInsideDevSourceRoot } from "./dev-source-root.js";
-import { parseGitPluginSpec } from "./git-install.js";
+import { parseGitPluginSpec } from "./git-source-spec.js";
 import {
   resolveOpenClawTrustedNpmPackageInstall,
   type NonClawHubInstallSourceClass,
@@ -148,9 +148,10 @@ export function resolvePluginInstallSourcePlan(params: {
       ? sourcePlan(
           {
             source: "git",
+            // Literal @ path characters must not become the outer git: ref delimiter.
             spec:
               isLocalGitUrl(git.url) && !git.url.startsWith("file:")
-                ? `git:${pathToFileURL(resolveUserPath(git.url)).href}${git.ref ? `@${git.ref}` : ""}`
+                ? `git:${pathToFileURL(resolveUserPath(git.url)).href.replaceAll("@", "%40")}${git.ref ? `@${git.ref}` : ""}`
                 : params.raw,
             mode: params.mode,
           },

@@ -10,6 +10,7 @@ import type {
   GenerationWorkerInput,
   GenerationWorkerReply,
 } from "./plugin-generation-worker-contract.js";
+import { resolvePluginPreparationExecArgv } from "./plugin-preparation-exec-argv.js";
 
 type PreparationPool = Awaited<ReturnType<typeof createPreparationPool>>;
 type PreparationOwner = {
@@ -27,6 +28,7 @@ export async function createPreparationPool(nativeSource: RetainedNativeWorkerSo
       service(): void;
       releaseRoot(): Promise<void>;
       registerNativeRoot: ReturnType<typeof createPluginGenerationNativeRoots>["allocate"];
+      retainNativeRoot: ReturnType<typeof createPluginGenerationNativeRoots>["retainByDirectory"];
     }
   >();
   const captures = await createPluginCaptureOwner(nativeSource, {
@@ -38,7 +40,6 @@ export async function createPreparationPool(nativeSource: RetainedNativeWorkerSo
       return client.registerNativeRoot(root);
     },
   });
-  let retired = false;
   const workerUrl = resolveRuntimeWorkerUrl(runtimeProcessEntrypoints.pluginGenerationPreparation);
   const pool = createOwnedWorkerTaskPool<GenerationWorkerInput, GenerationWorkerReply>(
     {
@@ -47,9 +48,8 @@ export async function createPreparationPool(nativeSource: RetainedNativeWorkerSo
       idleTimeoutMs: 0,
       restartOnError: false,
       prepareWorker: () => ({
-        options: {},
+        options: { execArgv: resolvePluginPreparationExecArgv(workerUrl) },
         releaseResources: async () => {
-          retired = true;
           // Captured handles cannot migrate to a replacement isolate. Stop queued
           // captures before releasing roots they might otherwise still use.
           void pool.close(new Error("Plugin preparation worker has closed")).catch(() => {});
@@ -80,7 +80,7 @@ export async function createPreparationPool(nativeSource: RetainedNativeWorkerSo
     captures,
     clients,
     get retired() {
-      return retired;
+      return pool.isClosed;
     },
     startTask(...args: Parameters<typeof pool.startTask>) {
       // A sibling's owner-controlled capture must not consume this call's deadline.

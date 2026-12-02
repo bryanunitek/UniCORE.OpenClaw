@@ -21,8 +21,7 @@ export async function prepareConfigFileWrite(
     assertCurrent?: () => void;
     destinationHardlinks?: "reject";
     durable?: boolean;
-    dirMode?: number;
-  } & Pick<ReplaceFileAtomicSyncOptions, "assertBeforeMutation" | "onDestinationState">,
+  } & Pick<ReplaceFileAtomicSyncOptions, "assertBeforeMutation" | "onDestinationState" | "dirMode">,
 ) {
   const { configPath, fsModule } = params;
   const assertCurrent = createConfigWriteAuthorityGuard(params.assertCurrent);
@@ -84,6 +83,7 @@ export async function prepareConfigFileWrite(
       return replaceFileAtomicSync({
         filePath: configPath,
         content: params.content,
+        allowDrvfsRenameRecovery: true,
         dirMode: params.dirMode ?? 0o700,
         mode: 0o600,
         copyFallbackOnPermissionError: true,

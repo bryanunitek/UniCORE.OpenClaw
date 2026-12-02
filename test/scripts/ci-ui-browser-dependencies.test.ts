@@ -17,8 +17,11 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 it.each([
   "ui/src/pages/workboard/workboard-native-bundle.e2e.test.ts",
   "ui/src/e2e/tooltip-first-activation.e2e.test.ts",
-  "ui/src/e2e/chat-loading-animation-retention.e2e.test.ts",
   "ui/src/e2e/overlay-menu-swap-webkit.e2e.test.ts",
+  "ui/src/e2e/logs-scroll.e2e.test.ts",
+  "ui/src/e2e/chat-composer-picker-layout.e2e.test.ts",
+  "ui/src/e2e/chat-history-reading-stability.e2e.test.ts",
+  "ui/src/e2e/chat-loading-animation-retention.e2e.test.ts",
 ])("installs WebKit only for the shard owning %s", (suite) => {
   const root = tempDirs.make("openclaw-ui-browser-dependencies-");
   const local = (file: string) => path.join(root, file);
@@ -31,8 +34,12 @@ it.each([
   mkdirSync(local("bin"));
   fixture(
     ".ci-harness/.github/actions/setup-playwright-webkit/action.yml",
-    "runs:\n  using: composite\n  steps:\n    - name: Record WebKit selection\n      shell: bash\n      run: pnpm record-webkit-selection\n",
+    readFileSync(".github/actions/setup-playwright-webkit/action.yml", "utf8").replaceAll(
+      "/etc/apt/",
+      local("apt") + path.sep,
+    ),
   );
+  fixture("apt/sources.list.d/ubuntu.sources", "Types: deb\n");
   symlinkSync(path.resolve("node_modules"), local("node_modules"), "junction");
   for (const file of [suite, sibling]) {
     fixture(file, 'throw new Error("Discovery must not execute test bodies");\n');
@@ -46,6 +53,10 @@ export default { test: {
   include: loadPatternListFromEnv("OPENCLAW_VITEST_INCLUDE_FILE") ?? ["ui/src/**/*.e2e.test.ts"],
   maxWorkers: 2, sequence: { sequencer: UiE2eSequencer },
 } };\n`,
+  );
+  symlinkSync(
+    path.resolve("test/vitest/vitest.pattern-file.ts"),
+    local("test/vitest/vitest.pattern-file.ts"),
   );
   for (const [command, body] of [
     [
@@ -79,6 +90,7 @@ export default { test: {
         VITEST_SHARD_COUNT: "2",
         UI_BROWSER_INSTALLS: local("installs"),
         UI_BROWSER_ARGS: local("args"),
+        RUNNER_TEMP: root,
       },
     });
     expect(result, result.stdout + result.stderr).toMatchObject({ status: 0, stderr: "" });
@@ -87,16 +99,27 @@ export default { test: {
   };
   run(1);
   run(2);
-  expect(read("installs")).toBe("record-webkit-selection\n");
+  expect(read("installs")).toBe(
+    [
+      "--dir ui exec which playwright",
+      "playwright install-deps webkit",
+      "--dir ui exec playwright install-deps webkit",
+      "--dir ui exec playwright install webkit",
+      "",
+    ].join("\n"),
+  );
   writeFileSync(local("installs"), "");
   run(1, [sibling]);
   expect(read("installs")).toBe("");
 });
 
 it.each([
-  ["recovery", 0],
-  ["fallback failure", 43],
-] as const)("installs FRV WebKit through frozen Q: %s", (_scenario, fallbackExit) => {
+  ["hosted recovery", "apt-mirrors.txt", 0, 124],
+  ["hosted fallback failure", "apt-mirrors.txt", 43, 124],
+  ["provider recovery", "blacksmith-ubuntu-mirrors.txt", 0, 124],
+  ["provider fallback failure", "blacksmith-ubuntu-mirrors.txt", 43, 124],
+  ["Ubuntu repository failure", "apt-mirrors.txt", 0, 100],
+] as const)("installs FRV WebKit through frozen Q: %s", (_, mirrorFile, fallbackExit, initial) => {
   const root = tempDirs.make("openclaw-frv-webkit-");
   const local = (file: string) => path.join(root, file);
   const steps = workflow.readWorkflow(".github/workflows/openclaw-repo-e2e-reusable.yml").jobs.test
@@ -136,13 +159,28 @@ it.each([
   }
   mkdirSync(local("bin"));
   mkdirSync(local("apt/apt.conf.d"), { recursive: true });
+  mkdirSync(local("apt/sources.list.d"));
+  writeFileSync(local("apt/sources.list.d/ubuntu.sources"), "Types: deb\n");
   mkdirSync(local("ui"));
   const mirrors = "https://slow.invalid/ubuntu\thigh\nhttps://fallback.invalid/ubuntu\tlow\n";
-  writeFileSync(local("apt/apt-mirrors.txt"), mirrors);
+  const inactiveMirrors = "https://inactive.invalid/ubuntu\nhttps://unused.invalid/ubuntu\n";
+  const inactiveFile = mirrorFile === "apt-mirrors.txt" ? "unused.txt" : "apt-mirrors.txt";
+  writeFileSync(local(`apt/${mirrorFile}`), mirrors);
+  writeFileSync(local(`apt/${inactiveFile}`), inactiveMirrors);
   writeFileSync(local("events"), "");
   for (const [command, body] of [
     ["id", "echo 1000"],
     ["sudo", '[ "$1" = -n ]; shift; export ROOT_PHASE=1; exec "$@"'],
+    [
+      "apt-get",
+      [
+        'sources="$CASE_ROOT/apt/apt.conf.d/99openclaw-webkit-sources"',
+        // A third-party image repository rejects updates unless APT selects only Ubuntu.
+        'grep -Fq "Dir::Etc::sourcelist \\"$CASE_ROOT/apt/sources.list.d/ubuntu.sources\\";" "$sources" &&',
+        'grep -Fq "Dir::Etc::sourceparts \\"$RUNNER_TEMP/openclaw-webkit-apt-sourceparts-disabled\\";" "$sources" || { echo "403 unrelated image repository" >&2; exit 100; }',
+        '[ "$1" != indextargets ] || printf "%s\\n" "mirror+file:$CASE_ROOT/apt/$MIRROR_FILE/" "https://packages.invalid/" "mirror+file:$CASE_ROOT/apt/$MIRROR_FILE/"',
+      ].join("\n"),
+    ],
     [
       "timeout",
       '[ "$ROOT_PHASE" = 1 ]; [ "$1" = --kill-after=10s ]; shift; export DEADLINE="$1"; shift; exec "$@"',
@@ -158,13 +196,14 @@ it.each([
     "#!/bin/bash",
     "set -euo pipefail",
     'config="$CASE_ROOT/apt/apt.conf.d/99openclaw-webkit-download-only"',
-    'first=$(head -n1 "$CASE_ROOT/apt/apt-mirrors.txt" | cut -f1)',
+    'first=$(head -n1 "$CASE_ROOT/apt/$MIRROR_FILE" | cut -f1)',
     'case "$*" in',
     '  "install-deps webkit")',
+    "    apt-get update",
     '    if [[ -f "$config" ]]; then',
     '      grep -q \'APT::Get::Download-Only "true";\' "$config"',
     '      echo "download $DEADLINE $first" >> "$CASE_ROOT/events"',
-    '      [[ "$first" != *slow.invalid* ]] || exit 124',
+    '      [[ "$first" != *slow.invalid* ]] || exit "$FIRST_EXIT"',
     '      exit "$FALLBACK_EXIT"',
     "    fi",
     '    [[ -z "${DEADLINE:-}" ]]',
@@ -187,16 +226,22 @@ it.each([
         ...process.env,
         PATH: local("bin") + path.delimiter + process.env.PATH,
         CASE_ROOT: root,
+        MIRROR_FILE: mirrorFile,
         FALLBACK_EXIT: String(fallbackExit),
+        FIRST_EXIT: String(initial),
+        RUNNER_TEMP: root,
       },
     },
   );
-  expect(result.status, result.stdout + result.stderr).toBe(fallbackExit);
+  const expectedExit = initial === 124 ? fallbackExit : initial;
+  expect(result.status, result.stdout + result.stderr).toBe(expectedExit);
   expect(readFileSync(local("events"), "utf8")).toBe(
     "download 120s https://slow.invalid/ubuntu\n" +
-      "download 300s https://fallback.invalid/ubuntu\n" +
-      (fallbackExit === 0 ? "install https://fallback.invalid/ubuntu\nbrowser\n" : ""),
+      (initial === 124 ? "download 300s https://fallback.invalid/ubuntu\n" : "") +
+      (expectedExit === 0 ? "install https://fallback.invalid/ubuntu\nbrowser\n" : ""),
   );
-  expect(readFileSync(local("apt/apt-mirrors.txt"), "utf8")).toBe(mirrors);
+  expect(readFileSync(local(`apt/${mirrorFile}`), "utf8")).toBe(mirrors);
+  expect(readFileSync(local(`apt/${inactiveFile}`), "utf8")).toBe(inactiveMirrors);
   expect(existsSync(local("apt/apt.conf.d/99openclaw-webkit-download-only"))).toBe(false);
+  expect(existsSync(local("apt/apt.conf.d/99openclaw-webkit-sources"))).toBe(false);
 });

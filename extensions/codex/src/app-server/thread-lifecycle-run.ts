@@ -15,6 +15,7 @@ import {
   isCodexPluginThreadBindingStale,
   type CodexPluginThreadConfig,
 } from "./plugin-thread-config.js";
+import { assertCodexProtectedContextCarrier } from "./protected-context-carrier.js";
 import {
   assertCodexBindingMayBeReplaced,
   type CodexAppServerPendingSupervisionBranch,
@@ -149,6 +150,12 @@ export async function startOrResumeThread(
         throwIfAborted,
       });
       serviceTierAdmission = context.serviceTierAdmission;
+      assertCodexProtectedContextCarrier(
+        params.client,
+        binding?.threadId,
+        Boolean(params.inferenceRoute),
+        splitCodexExtraSystemPrompt(params.params).turn,
+      );
       // Managed requests own a parent-local carrier. Only uncovered connections
       // put refreshable instructions in native thread state; recompute after route changes.
       params.refreshableInstructions = params.inferenceRoute
@@ -277,7 +284,7 @@ export async function startOrResumeThread(
         threadId: current.threadId,
         ...details,
       });
-      stageBindingReplacement("rotating a stale thread binding");
+      stageBindingReplacement(`changing ${changed}`);
     };
     const transientDelegationRestriction =
       params.params.delegationCapability === "report_only" ||
@@ -301,8 +308,7 @@ export async function startOrResumeThread(
     let restrictedResumeCandidate = false;
     if (binding?.pendingResumeConfiguration) {
       const resumed = await resumePendingCodexThread(params, {
-        ...preflight,
-        prepareRequestContext,
+        ...(await prepareRequestContext()),
         binding,
         stageBindingReplacement,
         releaseRetainedThread: (threadId, assertCurrent) =>
@@ -636,7 +642,6 @@ export async function startOrResumeThread(
           const resumeBinding = binding;
           const resumed = await resumeExistingCodexThread(params, {
             ...requestContext,
-            prepareRequestContext: async () => requestContext,
             binding: resumeBinding,
             requireRestrictedThreadConfigFingerprint: restrictedResumeCandidate,
             stageBindingReplacement,
@@ -645,12 +650,13 @@ export async function startOrResumeThread(
             buildLoadedPluginThreadConfig,
             prepareResume: () => prepareCodexThreadResume(params, resumeBinding, requestContext),
             releaseRetainedThread: async (assertCurrent) => {
-              await releaseRetainedThread(
+              const released = await releaseRetainedThread(
                 resumeBinding.threadId,
                 resumeBinding.clientId,
                 assertCurrent,
                 { waitForBackgroundCleanup: true },
               );
+              return released && (!resumeBinding.clientId || resumeBinding.clientId === clientId);
             },
           });
           if (resumed) {

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expectBytesEqual } from "../../test/helpers/file-snapshots.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { writeFixtureJsonSync } from "../cli/cli-fixtures.test-support.js";
 import { automaticallyCleanUpdateRecovery } from "../cli/update-cli/automatic-cleanup.js";
@@ -32,8 +33,10 @@ import {
   getUpdateRun,
   recordUpdateRunPhase,
   recordUpdateRunStep,
+  recordUpdateRunVerification,
 } from "../infra/update-run-ledger.js";
 import type { UpdateRunPhase, UpdateRunRecord } from "../infra/update-run-record.js";
+import { updateRunWarningMessages } from "../infra/update-run-step.js";
 import * as updateRunWrites from "../infra/update-run-write.async.js";
 import type { UpdateRunResult } from "../infra/update-runner-types.js";
 import { defaultRuntime } from "../runtime.js";
@@ -139,6 +142,14 @@ async function fail(runId: string, at: number) {
   expect(getUpdateRun(runId, { env })?.status).toBe("failed");
   return result;
 }
+function verifyHealthy(runId: string) {
+  const ready = { serviceRunning: true, versionMatch: true, settled: true, readyz: true };
+  recordUpdateRunVerification(
+    runId,
+    { ...ready, channelsReady: true, coreReady: true, pluginErrors: [] },
+    { env },
+  );
+}
 async function recoveryFixture() {
   const fixture = await createVerifiedRecoveryStore();
   env = fixture.store.env;
@@ -156,7 +167,7 @@ function originalBytes(fixture: Awaited<ReturnType<typeof recoveryFixture>>) {
 function expectOriginals(originals: Map<string, Buffer>) {
   for (const [file, contents] of originals) {
     expect(fs.existsSync(file), file).toBe(true);
-    expect(fs.readFileSync(file)).toEqual(contents);
+    expectBytesEqual(fs.readFileSync(file), contents, file);
   }
 }
 function warning(detail: string) {
@@ -246,7 +257,7 @@ async function cleanUp() {
   await closeOpenClawStateDatabaseAsync();
   const report = await retireSessionSqliteRecovery({
     env,
-    preview: inspectSessionSqliteRecovery({ cfg: {}, env }),
+    preview: await inspectSessionSqliteRecovery({ cfg: {}, env }),
     readConfig: async () => ({}),
     confirm: async () => true,
   });
@@ -287,7 +298,6 @@ it.each(["archive", "interrupted claim"] as const)(
   "manual cleanup retires a pre-reboot original from its %s",
   async (witness) => {
     const { backup, source, manifestPath } = await migrationOriginal(true);
-
     writeAfterReboot(source);
     // An earlier run durably claimed the original, then stopped at the destination check.
     const retained =
@@ -315,7 +325,7 @@ it("keeps a pre-reboot original when its destination was restored as a new file"
     outcome: "blocked",
     reason: "destination-verification-failed",
   });
-  expect(fs.readFileSync(backup)).toEqual(original);
+  expectBytesEqual(fs.readFileSync(backup), original, backup);
   const recorded = readSessionSqliteMigrationManifest(manifestPath)!.targets[0]!.databaseIdentity!;
   expect(recorded.dev).not.toBe(String(fs.statSync(source, { bigint: true }).dev));
 });
@@ -337,7 +347,7 @@ it("keeps an original when its destination reports another volume than the origi
   const { runId } = capturedRun(now + 60_000);
   const result = await complete(runId, now + 61_000);
   expect(result.steps.at(-1)?.advisory?.message).toContain("destination-verification-failed");
-  expect(fs.readFileSync(backup)).toEqual(original);
+  expectBytesEqual(fs.readFileSync(backup), original, backup);
 });
 
 it.each([true, false])(
@@ -477,9 +487,9 @@ it("allows its current Gateway owner to mutate a recovery destination during ret
       expect(fs.existsSync(file), file).toBe(false);
     }
     for (const [file, contents] of protectedOriginals) {
-      expect(fs.readFileSync(file), file).toEqual(contents);
+      expectBytesEqual(fs.readFileSync(file), contents, file);
     }
-    expect(fs.readFileSync(fixture.store.configPath)).toEqual(configBefore);
+    expectBytesEqual(fs.readFileSync(fixture.store.configPath), configBefore, "Gateway config");
     using database = new DatabaseSync(fixture.target.sqlitePath, { readOnly: true });
     expect(database.prepare("SELECT * FROM session_nodes ORDER BY session_key").all()).toEqual(
       sessionsBefore,
@@ -572,7 +582,7 @@ it("stops owned retirement when its recovery destination file is replaced", asyn
       }
     });
     expect(replaced).toBe(true);
-    expect(result?.advisory?.message).toContain("stage=file-stat, ownedMutation=true");
+    expect(result?.advisory?.message).toContain("Recovery destination database changed");
     for (const [file, contents] of originals) {
       const move = readSessionSqliteMigrationManifest(
         fixture.manifestPath,
@@ -584,7 +594,7 @@ it("stops owned retirement when its recovery destination file is replaced", asyn
           ? disposal.claimPath
           : undefined;
       expect(retained, file).toBeDefined();
-      expect(fs.readFileSync(retained!)).toEqual(contents);
+      expectBytesEqual(fs.readFileSync(retained!), contents, file);
     }
   } finally {
     owner.release();
@@ -655,7 +665,7 @@ it.each(["before-first-effect", "claim-publication", "first-unlink"] as const)(
       const retained = remaining();
       expect(retained).toHaveLength(phase === "first-unlink" ? 1 : 2);
       for (const { original, retained: file } of retained) {
-        expect(fs.readFileSync(file)).toEqual(originals.get(original));
+        expectBytesEqual(fs.readFileSync(file), originals.get(original)!, file);
       }
       if (phase !== "first-unlink") {
         expectOriginals(originals);
@@ -708,8 +718,10 @@ it("does not retire artifacts when another process owns live state", async () =>
         throw new Error("Foreign owner exited before acquiring its lock");
       }),
     ]);
+    vi.spyOn(performance, "now").mockReturnValueOnce(5).mockReturnValue(29);
     const result = await automaticallyCleanUpdateRecovery(second, env);
     expect(result?.advisory?.message).toMatch(/owner|ownership|Gateway/);
+    expect(result?.durationMs).toBe(24);
     expect(fs.existsSync(original)).toBe(true);
     expect(getUpdateRun(second, { env })?.status).toBe("succeeded");
   } finally {
@@ -749,7 +761,9 @@ it("retires a failed update's own capture only when it never activated", async (
   await complete(succeeded, now - 60_000);
   const activated = failedRun(now, ["staging", "validating", "activating"]);
   const activatedResult = await fail(activated.runId, now + 1_000);
+  // An activated failure keeps its own capture; with nothing older to release it adds no step.
   expect(activatedResult.steps.map((step) => step.name)).not.toContain("recovery-artifact-cleanup");
+  expect(fs.existsSync(activated.directory)).toBe(true);
   const unactivated = failedRun(now + 2_000, ["staging", "validating"]);
   const result = await fail(unactivated.runId, now + 3_000);
   expect(fs.existsSync(unactivated.directory)).toBe(false);
@@ -765,11 +779,35 @@ it("retires a failed update's own capture only when it never activated", async (
   );
 });
 
+it.each([true, false])(
+  "retires an update's own copies once its Gateway is verified healthy (verified: %s)",
+  async (verified) => {
+    const runId = start(now - 1_000);
+    const directory = capture(runId);
+    // Activation's Doctor migration completes inside the run.
+    const { backup } = await migrationOriginal();
+    if (verified) {
+      verifyHealthy(runId);
+    }
+    const result = await complete(runId, now + 60_000);
+    expect([directory, backup].map(fs.existsSync)).toEqual([!verified, !verified]);
+    const cleanup = result.steps.at(-1);
+    expect(cleanup).toMatchObject({ name: "recovery-artifact-cleanup", exitCode: 0 });
+    expect(cleanup?.advisory).toBeUndefined();
+  },
+);
+
 it("keeps the triggering update's capture when the wall clock moves backward", async () => {
   const { runId, directory: current } = capturedRun(now + 60_000);
   const result = await complete(runId, now);
   expect(fs.existsSync(current)).toBe(true);
   expect(result.steps.at(-1)?.advisory?.message).toContain("triggering update");
+  // A warning-only attempt records no stale summary beside its warning.
+  expect(
+    getUpdateRun(runId, { env })?.steps.find(
+      (step) => step.step === "diagnostic:recovery-artifact-cleanup",
+    )?.detail,
+  ).toBe("Update backup cleanup did not finish on its latest attempt; see its warning.");
 });
 
 it.each([true, false])(
@@ -876,5 +914,107 @@ it.each(["intent", "unlink-pending", "retained"] as const)(
       });
       expect(target.completedMoves[0]!.artifact!.disposal.state).toBe("disposed");
     }
+  },
+);
+
+it("retires an already-current run's own capture when that run ends", async () => {
+  const { runId, directory } = capturedRun(now);
+  using clock = vi.spyOn(Date, "now");
+  clock.mockReturnValue(now + 1_000);
+  vi.mocked(defaultRuntime.log).mockClear();
+  const emit = await prepareUpdateCommandTerminalResult(
+    { opts: { json: false, run: { runId, env } } },
+    { status: "skipped", mode: "git", reason: "already-current", steps: [], durationMs: 1 },
+    { rolledBack: false },
+  );
+  const result = await emit();
+  expect(getUpdateRun(runId, { env })?.status).toBe("skipped");
+  expect(fs.existsSync(directory)).toBe(false);
+  // The plain-text report says what the cleanup removed.
+  const summary = result.steps.at(-1)?.diagnostics?.[0];
+  expect(summary).toContain("removed 1 item");
+  expect(vi.mocked(defaultRuntime.log).mock.calls.flat()).toContain(summary);
+});
+
+it.each([false, true])(
+  "settles late Gateway cleanup warnings (receipt write fails: %s)",
+  async (writeFails) => {
+    const { runId: failed, directory: failedCapture } = capturedRun(now - 240_000);
+    {
+      using clock = vi.spyOn(Date, "now");
+      clock.mockReturnValue(now - 200_000);
+      finishUpdateRun(failed, { status: "rolled-back" }, { env });
+    }
+    const { runId, directory } = capturedRun(now);
+    // An unreadable manifest makes the first cleanup warn; it is gone before the rerun.
+    const unreadable = path.join(resolveSessionSqliteMigrationRunsDir(env), "unreadable.json");
+    fs.mkdirSync(path.dirname(unreadable), { recursive: true });
+    fs.writeFileSync(unreadable, "{");
+    recordUpdateRunStep(
+      runId,
+      { step: "warning:unrelated", status: "completed", detail: "other warning" },
+      { env },
+    );
+    // Cleanup runs before the Gateway's health verification is recorded.
+    const first = (await complete(runId, now + 1_000)).steps.at(-1);
+    expect(first?.advisory?.message).toContain("unreadable-manifest");
+    expect([failedCapture, directory].map(fs.existsSync)).toEqual([true, true]);
+    fs.unlinkSync(unreadable);
+    {
+      using clock = vi.spyOn(Date, "now");
+      clock.mockReturnValue(now + 30_000);
+      verifyHealthy(runId);
+    }
+    await closeOpenClawStateDatabaseAsync();
+    const lock = await acquireGatewayLock({ env, role: "gateway", allowInTests: true });
+    expect(lock).toBeTruthy();
+    using receiptWrite = vi.spyOn(updateRunWrites, "recordUpdateRunStepAsync");
+    if (writeFails) {
+      receiptWrite.mockRejectedValue(new Error("receipt write unavailable"));
+    }
+    let completed: UpdateRunRecord | undefined;
+    try {
+      completed = await finalizeRestartUpdateRun({
+        kind: "update",
+        status: "ok",
+        ts: now + 30_000,
+        stats: { runId },
+      });
+    } finally {
+      await lock?.release();
+    }
+    expect(completed?.status).toBe("succeeded");
+    const warnings = updateRunWarningMessages(completed!.steps);
+    expect(warnings).toContain("other warning");
+    expect(warnings.join("\n")).not.toContain("unreadable-manifest");
+    expect([failedCapture, directory].map(fs.existsSync)).toEqual([false, false]);
+    if (writeFails) {
+      expect(completed?.steps).toContainEqual(warning("receipt write unavailable"));
+      expect(getUpdateRun(runId, { env })?.steps).toContainEqual(warning("unreadable-manifest"));
+      return;
+    }
+    expect(warnings).toEqual(["other warning"]);
+    // The run record now holds only the rerun's report: no earlier line or warning survives.
+    const report = getUpdateRun(runId, { env })!.steps.filter((step) =>
+      step.step.includes("recovery-artifact-cleanup"),
+    );
+    expect(report.map((step) => step.step).toSorted()).toEqual([
+      "diagnostic:recovery-artifact-cleanup",
+      "recovery-artifact-cleanup",
+      "warning:recovery-artifact-cleanup",
+    ]);
+    expect(report.find((step) => step.step.startsWith("diagnostic:"))?.detail).toBe(
+      completed?.steps.find((step) => step.step === "diagnostic:recovery-artifact-cleanup")?.detail,
+    );
+    // The earlier warning no longer counts; the resolution is a diagnostic in the result.
+    expect(report.find((step) => step.step.startsWith("warning:"))).toMatchObject({
+      status: "skipped",
+    });
+    expect(report.find((step) => step.step.startsWith("warning:"))?.detail).toBeUndefined();
+    expect(
+      completed?.steps.some(
+        (step) => step.detail === "An earlier cleanup warning was resolved by a later cleanup.",
+      ),
+    ).toBe(true);
   },
 );

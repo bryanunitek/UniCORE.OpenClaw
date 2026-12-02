@@ -92,8 +92,7 @@ it("keeps enlarged child groups apart when child loading settles after reopening
     createGateway(createTestGatewayClient(async () => ({}))),
     harness.sessions,
   );
-  document.documentElement.style.setProperty("--control-ui-text-scale", "1.5");
-  sidebar.style.cssText = "display:block;width:320px;height:700px";
+  sidebar.style.cssText = "display:block;width:320px;height:700px;--control-ui-text-scale:1.25";
   const scroller = sidebar.querySelector<HTMLElement>(".sidebar-shell__body")!;
   scroller.style.cssText = "height:600px;flex:none;overflow:auto";
   sidebar.setSessionSortMode("created");

@@ -35,9 +35,11 @@ export interface ReleaseValidationWaiver {
   childRole: string;
   jobName: string;
   reason: string;
+  cancelledStep?: string;
   testFailures?: {
     stepName: string;
     signatures: { kind: "vitest"; file: string; test: string }[];
+    alternativeSignatures?: { kind: "vitest"; file: string; test: string }[][];
   };
   evidence?: { runId: string; runAttempt: number };
   qualificationExemption?: QualificationExemptionEvidence;

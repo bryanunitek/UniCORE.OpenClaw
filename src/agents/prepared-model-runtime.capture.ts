@@ -20,21 +20,18 @@ const catalogCaptures = new WeakMap<
   }
 >();
 
-const admittedCatalogs = new WeakMap<PreparedModelRuntimeSnapshot, ModelCatalogSnapshot>();
-const admittedPublishedCatalogs = new WeakMap<PreparedModelRuntimeSnapshot, ModelCatalogSnapshot>();
-
 /** Passive inventory captured at admission; the caller must hold the matching turn lease. */
 export function readCapturedPreparedModelRuntimeCatalog(
   snapshot: PreparedModelRuntimeSnapshot,
 ): ModelCatalogSnapshot | undefined {
-  return admittedCatalogs.get(snapshot);
+  return snapshot.capturedModelCatalog?.admitted;
 }
 
 /** Exact catalog the picker read at admission; route evidence for native-owned models. */
 export function readAdmittedPublishedModelCatalog(
   snapshot: PreparedModelRuntimeSnapshot,
 ): ModelCatalogSnapshot | undefined {
-  return admittedPublishedCatalogs.get(snapshot);
+  return snapshot.capturedModelCatalog?.published;
 }
 
 /** Captures published executable and native model facts without changing any open lease. */
@@ -56,20 +53,25 @@ export function capturePreparedModelRuntimeCatalog(
         catalog.routeVariants.length > 0 ||
         snapshot.modelCatalog.entries.length > 0 ||
         snapshot.modelCatalog.routeVariants.length > 0);
+    const admittedCatalog = nativeCatalog
+      ? mergePreparedNativeCatalog(catalog, {
+          ...catalog,
+          entries: [...catalog.entries, ...snapshot.modelCatalog.entries],
+          routeVariants: [...catalog.routeVariants, ...snapshot.modelCatalog.routeVariants],
+        })
+      : (catalog ?? snapshot.modelCatalog);
     cached = {
       models,
       catalog,
-      admittedCatalog: nativeCatalog
-        ? mergePreparedNativeCatalog(catalog, {
-            ...catalog,
-            entries: [...catalog.entries, ...snapshot.modelCatalog.entries],
-            routeVariants: [...catalog.routeVariants, ...snapshot.modelCatalog.routeVariants],
-          })
-        : (catalog ?? snapshot.modelCatalog),
+      admittedCatalog,
       // Preserve bare configured owners when there are no capability rows to capture.
       capturedSnapshot: hasCatalogFacts
         ? Object.freeze({
             ...snapshot,
+            capturedModelCatalog: {
+              admitted: admittedCatalog,
+              published: catalog ?? snapshot.modelCatalog,
+            },
             ...(nativeCatalog
               ? { modelCatalog: mergePreparedNativeCatalog(catalog, snapshot.modelCatalog) }
               : {}),
@@ -80,8 +82,6 @@ export function capturePreparedModelRuntimeCatalog(
     catalogCaptures.set(snapshot, cached);
   }
   const capturedNative = cached.capturedSnapshot;
-  admittedCatalogs.set(capturedNative, cached.admittedCatalog);
-  admittedPublishedCatalogs.set(capturedNative, cached.catalog ?? snapshot.modelCatalog);
   if (!models?.size) {
     if (capturedNative !== snapshot) {
       copyPreparedModelRuntimeAuthBindings(snapshot, capturedNative);
@@ -90,17 +90,20 @@ export function capturePreparedModelRuntimeCatalog(
   }
   const captured: PreparedModelRuntimeSnapshot = Object.freeze({
     ...capturedNative,
+    capturedModelCatalog: {
+      admitted: cached.admittedCatalog,
+      published: cached.catalog ?? snapshot.modelCatalog,
+    },
     readPublishedModels: () => models,
     routeModelResolutionMemo: cached.memo,
-    createStores: (publishedModels = models) => snapshot.createStores(publishedModels),
+    createStores: (publishedModels, selectedModel) =>
+      snapshot.createStores(publishedModels ?? models, selectedModel),
   });
   copyPreparedModelRuntimeAuthBindings(snapshot, captured);
-  admittedCatalogs.set(captured, cached.admittedCatalog);
-  admittedPublishedCatalogs.set(captured, cached.catalog ?? snapshot.modelCatalog);
   return captured;
 }
 
-/** Equal model inputs can share inventory, never the caller's live-versus-scoped policy binding. */
+/** Shared model inventory never replaces a caller's admitted live-versus-scoped policy. */
 export function withPreparedModelRuntimePolicyConfig(
   snapshot: PreparedModelRuntimeSnapshot,
   readPolicyConfig: (() => OpenClawConfig) | undefined,
@@ -109,24 +112,24 @@ export function withPreparedModelRuntimePolicyConfig(
     return snapshot;
   }
   const captured = Object.freeze({ ...snapshot });
-  copyPreparedModelRuntimeSnapshotBindings(snapshot, captured);
+  copyPreparedModelRuntimeAuthBindings(snapshot, captured);
   bindPreparedModelRuntimeAuth(captured, { readPolicyConfig });
   return captured;
 }
 
-/** Preserve admission facts when a host adds run-local fields to a snapshot. */
-export function copyPreparedModelRuntimeSnapshotBindings<T extends PreparedModelRuntimeSnapshot>(
+export function stampPreparedModelRuntimeSnapshotConfig(
   snapshot: PreparedModelRuntimeSnapshot,
-  target: T,
-): T {
-  copyPreparedModelRuntimeAuthBindings(snapshot, target);
-  const catalog = admittedCatalogs.get(snapshot);
-  if (catalog) {
-    admittedCatalogs.set(target, catalog);
+  config: OpenClawConfig,
+  readPolicyConfig: (() => OpenClawConfig) | undefined,
+): PreparedModelRuntimeSnapshot {
+  if (
+    snapshot.config === config &&
+    getPreparedModelRuntimePolicyConfigReader(snapshot) === readPolicyConfig
+  ) {
+    return snapshot;
   }
-  const published = admittedPublishedCatalogs.get(snapshot);
-  if (published) {
-    admittedPublishedCatalogs.set(target, published);
-  }
-  return target;
+  const stamped = Object.freeze({ ...snapshot, config });
+  copyPreparedModelRuntimeAuthBindings(snapshot, stamped);
+  bindPreparedModelRuntimeAuth(stamped, { readPolicyConfig });
+  return stamped;
 }

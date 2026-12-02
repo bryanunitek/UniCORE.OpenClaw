@@ -27,32 +27,29 @@ describe("resolveCronRunErrorReason", () => {
   });
 });
 
-describe("cron terminal retry policy", () => {
-  it.each([
-    { reason: "aborted", expected: { kind: "reason", reason: "timeout" } },
-    { reason: "timed_out", expected: { kind: "reason", reason: "timeout" } },
-    { reason: "hard_timeout", expected: { kind: "reason", reason: "timeout" } },
-    { reason: "cancelled", expected: { kind: "aborted" } },
-    { reason: "superseded", expected: { kind: "aborted" } },
-    { reason: "failed", expected: { kind: "reason", reason: "unknown" } },
-  ] as const)("classifies $reason from facts, not display text", ({ reason, expected }) => {
-    expect(resolveCronAgentErrorClassification({ reason, status: "error" })).toEqual(expected);
-  });
-
-  it("keeps revoked authority permanent while preserving hard timeout precedence", () => {
+it.each([
+  { reason: "failed", expected: { kind: "permanent" } },
+  { reason: "hard_timeout", expected: { kind: "reason", reason: "timeout" } },
+  { reason: "cancelled", expected: { kind: "aborted" } },
+  { reason: "superseded", expected: { kind: "aborted" } },
+  {
+    reason: "failed",
+    stopReason: "auth-revoked",
+    expected: { kind: "reason", reason: "auth_permanent" },
+  },
+] as const)(
+  "keeps $reason/$stopReason precedence over a recorded configuration refusal",
+  (test) => {
     expect(
-      resolveCronAgentErrorClassification({
-        reason: "aborted",
-        status: "error",
-        stopReason: "auth-revoked",
-      }),
-    ).toEqual({ kind: "reason", reason: "auth_permanent" });
-    expect(
-      resolveCronAgentErrorClassification({
-        reason: "hard_timeout",
-        status: "timeout",
-        stopReason: "auth-revoked",
-      }),
-    ).toEqual({ kind: "reason", reason: "timeout" });
-  });
-});
+      resolveCronAgentErrorClassification(
+        {
+          status: "error",
+          reason: test.reason,
+          ...("stopReason" in test ? { stopReason: test.stopReason } : {}),
+        },
+        undefined,
+        { kind: "permanent" },
+      ),
+    ).toEqual(test.expected);
+  },
+);

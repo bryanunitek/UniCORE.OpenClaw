@@ -8,6 +8,7 @@ import type {
   ComposerDictationSession,
   placeComposerDictation,
 } from "./composer-dictation-session.ts";
+import type { RealtimeTalkLevelSignal } from "./talk/level.ts";
 
 const HOLD_ARM_DELAY_MS = 150,
   HOLD_PROGRESS_MS = 350;
@@ -22,6 +23,7 @@ type ComposerDictationFailure = {
 type ComposerDictationOwnerOptions = {
   client: GatewayBrowserClient | null;
   sessionKey?: string;
+  prepareSession?: () => Promise<string | undefined>;
   draftKey?: string;
   connected: boolean;
   enabled: boolean;
@@ -76,18 +78,24 @@ export class ComposerDictationOwner extends EventTarget {
     return this.phase === "stopping";
   }
 
+  // Stop releases the microphone and typing lock before the final text arrives.
   get transcribing(): boolean {
     return Boolean(this.commits?.size);
   }
 
+  get locksComposer(): boolean {
+    return this.phase !== "idle";
+  }
+
+  /** Places a transcript in a draft; there is nothing to place before capture loads. */
   placeTranscript(
     ...args: Parameters<typeof placeComposerDictation>
   ): ReturnType<typeof placeComposerDictation> | undefined {
     return this.commits?.place(...args);
   }
 
-  get locksComposer(): boolean {
-    return this.phase !== "idle";
+  get inputLevel(): RealtimeTalkLevelSignal | undefined {
+    return this.session?.inputLevel;
   }
 
   get transcript(): string {
@@ -141,6 +149,10 @@ export class ComposerDictationOwner extends EventTarget {
   }
 
   handlePointerDown(event: PointerEvent): boolean {
+    if (event.button === 0 && this.active) {
+      // A new press is explicit Stop, even if the held release was lost outside the window.
+      this.clearClickSuppression();
+    }
     if (event.button !== 0 || this.phase !== "idle" || !this.canHold()) {
       return false;
     }
@@ -173,6 +185,8 @@ export class ComposerDictationOwner extends EventTarget {
     listen(document, "pointermove", this.handleDocumentPointerMove, pointerOptions);
     listen(document, "pointerup", this.handleDocumentPointerUp, pointerOptions);
     listen(document, "pointercancel", this.handleDocumentPointerCancel, pointerOptions);
+    listen(document, "visibilitychange", this.handleGestureInterruption, pointerOptions);
+    listen(window, "blur", this.handleGestureInterruption, pointerOptions);
     this.suppressionListeners?.abort();
     this.suppressionListeners = new AbortController();
     const suppressionOptions = { signal: this.suppressionListeners.signal };
@@ -184,7 +198,13 @@ export class ComposerDictationOwner extends EventTarget {
   handleClick(event: MouseEvent): void {
     if (this.suppressedPointerId !== null) {
       this.clearClickSuppression();
-    } else if (this.active) {
+      // Keyboard/assistive Stop has no pointer-release click to suppress.
+      if (event.detail !== 0 || !this.active) {
+        event.preventDefault();
+        return;
+      }
+    }
+    if (this.active) {
       void this.finishActive();
     } else if (this.phase === "idle") {
       this.options.onTap?.();
@@ -267,18 +287,14 @@ export class ComposerDictationOwner extends EventTarget {
     this.cancel();
   };
 
-  // Permission prompts blur the window while microphone access is pending.
-  // A hidden page still ends capture; switching apps during startup can keep
-  // that startup pending until permission settles.
-  private readonly handleWindowLeave = (event: Event): void => {
-    if (
-      event.type === "visibilitychange" ? document.visibilityState !== "hidden" : this.connecting
-    ) {
+  // Only an unfinished hold gesture depends on focus/visibility. Latching capture
+  // removes these listeners with the pointer gesture, so background dictation continues.
+  private readonly handleGestureInterruption = (event: Event): void => {
+    if (event.type === "visibilitychange" && document.visibilityState !== "hidden") {
       return;
     }
-    // Stop capture on focus loss without discarding the dictated draft.
     this.clearClickSuppression();
-    void this.finishActive();
+    void this.stop({ commit: false });
   };
 
   private canHold(): boolean {
@@ -296,7 +312,7 @@ export class ComposerDictationOwner extends EventTarget {
       await this.stop({ commit: false });
       return;
     }
-    if (this.options.dictationAvailable === false) {
+    if (this.options.dictationAvailable === false && !this.options.prepareSession) {
       this.clearPointerGesture();
       this.setPhase("idle");
       this.options.onDictationUnavailable?.();
@@ -304,8 +320,8 @@ export class ComposerDictationOwner extends EventTarget {
       // suppression only after handleClick has had a chance to consume the tail.
       return;
     }
-    // Crossing the threshold latches dictation. Pointer ownership ends here,
-    // while Escape/visibility/blur keep guarding the live capture lifecycle.
+    // Crossing the threshold latches dictation. Recording no longer depends on
+    // the pointer, window focus, or page visibility; explicit controls still stop it.
     this.clearPointerGesture();
     const captureStart = {};
     this.captureStart = captureStart;
@@ -320,6 +336,9 @@ export class ComposerDictationOwner extends EventTarget {
     try {
       // Preserve Safari playback activation before the lazy capture module loads.
       this.playback.prepare(client, () => this.cancel());
+      const sessionKey = this.options.prepareSession
+        ? await this.options.prepareSession()
+        : this.options.sessionKey;
       const { ComposerDictationSession, ComposerDictationCommits, describeDictationStartError } =
         await import("./composer-dictation-session.ts");
       if (
@@ -356,7 +375,7 @@ export class ComposerDictationOwner extends EventTarget {
             }
           },
         },
-        { sessionKey: this.options.sessionKey },
+        { sessionKey },
       );
       this.session = session;
       await session.start();
@@ -477,8 +496,6 @@ export class ComposerDictationOwner extends EventTarget {
       this.cancellationListeners = new AbortController();
       const options = { signal: this.cancellationListeners.signal };
       listen(document, "keydown", this.handleDocumentKeyDown, options);
-      listen(document, "visibilitychange", this.handleWindowLeave, options);
-      listen(window, "blur", this.handleWindowLeave, options);
     } else {
       this.cancellationListeners?.abort();
       this.cancellationListeners = null;

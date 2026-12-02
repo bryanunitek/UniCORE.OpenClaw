@@ -18,6 +18,7 @@ import {
   type TextProjection,
 } from "../shared/text/text-projection.js";
 import { resolveCurrentSourceMessagingToolPartial } from "./embedded-agent-helpers/messaging-dedupe.js";
+import { userFacingTextFilters } from "./embedded-agent-helpers/sanitize-user-facing-text.js";
 import { updateLiveEditDiffProgress } from "./embedded-agent-live-edit-diff.js";
 import { runBestEffortCallback } from "./embedded-agent-subscribe.callback.js";
 import { recordPendingAssistantReplyDirectives } from "./embedded-agent-subscribe.handlers.messages.replies.js";
@@ -294,6 +295,7 @@ export function handleMessageUpdate(
     const preparedCommentaryText = extractAssistantCommentaryText(
       streamAssistant,
       (_text, final) => (final ? preparedCommentarySource : ""),
+      (ctx.state.commentaryTextProjection ??= createTextProjection(userFacingTextFilters())),
     );
     if (
       (preparedCommentaryText || previousCommentaryText) &&
@@ -388,8 +390,8 @@ export function handleMessageUpdate(
     final: finalText,
   });
   const preparedSource = ctx.getPartialReplySourceText();
-  // Only the initial protocol prefix can hold or rewrite source bytes; later chunks append verbatim.
-  chunk = snapshot || !previousPreparedSource ? preparedSource : chunk;
+  // The protocol can hold or release a split prefix inside a final envelope.
+  chunk = snapshot ? preparedSource : preparedSource.slice(previousPreparedSource.length);
   let next = shouldReadPartialText
     ? (snapshot?.text ?? extractAssistantVisibleText(selectedAssistant)).trimEnd()
     : undefined;

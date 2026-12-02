@@ -173,7 +173,11 @@ it("restores the deleted thread inference route after manual resume without dist
     expect(getCodexInferenceThread(client, sibling.threadId)).toBe(siblingRoute);
     await patchSessionEntry({
       ...context.sessionTarget,
-      update: () => ({ sessionId: "session-after-delete" }),
+      update: () => ({
+        sessionId: "session-after-delete",
+        modelOverride: params.modelId,
+        providerOverride: params.provider,
+      }),
     });
     const resumedContext = {
       ...context,

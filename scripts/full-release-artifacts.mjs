@@ -20,6 +20,7 @@ import {
 } from "./lib/actions-artifact-archive.mjs";
 import { isRecord } from "./lib/record-shared.mjs";
 import { parseReleaseVersion } from "./lib/release-version.mjs";
+import { resolveFullReleaseNpmPreflight } from "./npm-preflight-tooling-identity.mjs";
 import {
   QUALIFIED_NPM_PREFLIGHT_SCHEMA,
   sameJobExecution,
@@ -45,7 +46,19 @@ function requireValue(condition, message) {
 }
 
 function api(repository, path, runGh = runReleaseToolingGh) {
-  return JSON.parse(runGh(["api", `repos/${repository}/${path}`]));
+  const args = ["api", `repos/${repository}/${path}`];
+  let response;
+  try {
+    response = runGh(args);
+  } catch (error) {
+    if (!isRecord(error) || String(error.stderr).trim() !== "unexpected end of JSON input") {
+      throw error;
+    }
+    // Replay this GET once when gh could not decode its response; a successful
+    // command's invalid JSON and all producer identity failures remain fatal.
+    response = runGh(args);
+  }
+  return JSON.parse(response);
 }
 
 function artifactRequest(env) {
@@ -159,11 +172,11 @@ export function validateArtifactProducerRun(
   return run;
 }
 
-function readArtifactRun(request, runId, runAttempt, options) {
+function readArtifactRun(request, runId, runAttempt, options, runGh) {
   validateArtifactProducerTuple(runId, runAttempt);
   return validateArtifactProducerRun(
     request,
-    api(request.repository, `actions/runs/${runId}`),
+    api(request.repository, `actions/runs/${runId}`, runGh),
     runId,
     runAttempt,
     options,
@@ -282,7 +295,7 @@ async function readArtifact(
   runId,
   name,
   fileName,
-  { retained = false, runGh, retryMetadataNotFound = false, deadlineMs } = {},
+  { retained = false, runGh, immutableReads, retryMetadataNotFound = false, deadlineMs } = {},
 ) {
   const metadata = findArtifact(request, runId, name, { retained, runGh });
   if (!metadata) {
@@ -301,6 +314,7 @@ async function readArtifact(
     },
     maxArchiveBytes: MAX_ARCHIVE_BYTES,
     token: process.env.GH_TOKEN,
+    immutableReads,
     retryMetadataNotFound: !retained && retryMetadataNotFound,
     outerDeadlineMs: deadlineMs,
   }).catch((/** @type {unknown} */ error) => {
@@ -454,6 +468,12 @@ async function reusePublicationArtifacts(env) {
   output((await verifyRetainedPublicationArtifacts(root, env)).outputs);
 }
 
+// The caller authenticates the root. This verifies its original producers, never
+// dispatches replacements, and deliberately lets unavailable artifacts fail closed.
+// Payload SHA-256 values hash the complete Actions ZIP; npm entries additionally
+// report the verified package digest, and Docker reports its manifest digest.
+// authenticatedPayloads must come from a caller-authenticated successful recovery.
+// Reuse checks each reconstructed record; the caller checks the complete inventory.
 export async function verifyRetainedPublicationArtifacts(root, env, options = {}) {
   requireValue(
     root?.workflowName === "Full Release Validation" &&
@@ -468,8 +488,19 @@ export async function verifyRetainedPublicationArtifacts(root, env, options = {}
       /^refs\/(?:heads|tags)\/.+$/u.test(root.workflowFullRef),
     "Retained publication artifacts require their original qualification root.",
   );
-  const runGh = retainedArtifactGh;
-  const readOptions = { retained: true, runGh };
+  const { immutableReads } = options;
+  const runGh = (args) => {
+    if (!immutableReads) {
+      return retainedArtifactGh(args);
+    }
+    // Capture unprojected job pages so every consumer of the same route sees
+    // the same raw response. Current runs and artifact metadata never replay.
+    const query = args.indexOf("--jq");
+    const request = query < 0 ? args : [...args.slice(0, query), ...args.slice(query + 2)];
+    const route = request[1].replace("repos/" + env.GITHUB_REPOSITORY + "/", "");
+    return immutableReads.text(route, () => retainedArtifactGh(request));
+  };
+  const readOptions = { retained: true, runGh, immutableReads };
   const artifacts = root.publicationArtifacts;
   const qualified = artifacts?.npmPreflight;
   const raw = qualified?.preparedBundle;
@@ -583,7 +614,6 @@ export async function verifyRetainedPublicationArtifacts(root, env, options = {}
     }
     return validateArtifactReceipt(receipt.value, request, runId, runAttempt);
   };
-  const { resolveFullReleaseNpmPreflight } = await import("./npm-preflight-tooling-identity.mjs");
   const npm = resolveFullReleaseNpmPreflight({
     manifest: root,
     repository: baseRequest.repository,

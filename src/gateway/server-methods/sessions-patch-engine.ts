@@ -78,6 +78,7 @@ export async function executeSessionPatchMutations(params: {
   diagnostics?: SessionPatchDiagnostics;
   operatorAuthority?: Promise<{ authority: AdmittedRunOperatorAuthority } | undefined>;
   followSharingRegistration?: SessionMutationAuthorization["followRegistration"];
+  readSessionSharing?: SessionMutationAuthorization["readTargetSharing"];
   onCreatedSessionCommitted?: SessionMutationAuthorization["recordCreatedSession"];
   patch: Omit<SessionsPatchParams, keyof PatchTargetIdentity>;
   targets: readonly MutationTarget[];
@@ -292,10 +293,17 @@ export async function executeSessionPatchMutations(params: {
               const first = group[0]!;
               const storage = preparation.storage.get(first.index);
               const groupTiming = params.diagnostics?.scope("snapshot");
-              const runtimeSelectionReleases: Array<() => void> = [];
+              const runtimeSelections: Array<{
+                validate?: () => ErrorShape | undefined;
+                release?: () => void;
+              }> = [];
+              const commitGuards = new Set<() => ErrorShape | undefined>();
               const releaseRuntimeSelections = () => {
-                for (const release of runtimeSelectionReleases.splice(0)) {
-                  release();
+                for (const selection of runtimeSelections.splice(0)) {
+                  if (selection.validate) {
+                    commitGuards.delete(selection.validate);
+                  }
+                  selection.release?.();
                 }
               };
               try {
@@ -310,12 +318,10 @@ export async function executeSessionPatchMutations(params: {
                 const createdSessions: Parameters<
                   NonNullable<SessionMutationAuthorization["recordCreatedSession"]>
                 >[0][] = [];
-                const commitGuards = new Set<() => ErrorShape | undefined>();
                 const originalGuards = group.map(({ index }) =>
                   expectDefined(originalCommitGuards[index], "original patch guard"),
                 );
                 const assertCommitAllowed = () => {
-                  operatorAuthority?.assertCurrent();
                   assertSessionPatchCommitAllowed({
                     personalModelSelection,
                     guards: commitGuards.size ? commitGuards : originalGuards,
@@ -351,7 +357,6 @@ export async function executeSessionPatchMutations(params: {
                           ],
                           archiveTransitions: [],
                         });
-                        operatorAuthority?.assertCurrent();
                       }
                       // Preflight facts can stale behind the writer queue; resolve this snapshot
                       // again so a new legacy alias is rejected rather than promoted or deleted.
@@ -465,6 +470,7 @@ export async function executeSessionPatchMutations(params: {
                           entry: projected.entry,
                           expectedEntry: existingEntry,
                           callerCanConsent: callerIsAdmin,
+                          operatorAuthority,
                           catalog: (await catalogs.available(target.targetAgentId))?.entries,
                           validateModelSelection: projected.validateModelSelection,
                           placement: { context: params.context, sessionKey: primaryKey },
@@ -474,15 +480,7 @@ export async function executeSessionPatchMutations(params: {
                         projectedOutcomes.push(runtimeSelection);
                         continue;
                       }
-                      if (runtimeSelection.release) {
-                        const release = runtimeSelection.release;
-                        runtimeSelectionReleases.push(() => {
-                          if (runtimeSelection.validate) {
-                            commitGuards.delete(runtimeSelection.validate);
-                          }
-                          release();
-                        });
-                      }
+                      runtimeSelections.push(runtimeSelection);
                       const permissionChanged =
                         projected.entry.permissionMode !== existingEntry?.permissionMode;
                       const sandboxChanged =
@@ -501,6 +499,7 @@ export async function executeSessionPatchMutations(params: {
                             ).prepareSessionPatchExecutionPermissionChange({
                               client,
                               context: params.context,
+                              readSessionSharing: params.readSessionSharing,
                               patch: target.fullPatch,
                               existingEntry,
                               entry: projected.entry,
@@ -515,6 +514,7 @@ export async function executeSessionPatchMutations(params: {
                         projectedOutcomes.push(executionPermissions);
                         continue;
                       }
+                      runtimeSelections.push(executionPermissions);
                       target.permissionChange = executionPermissions.change;
                       const authorizationFailure = mutationTargets[target.index]!.commitGuard();
                       if (authorizationFailure) {
@@ -615,9 +615,8 @@ export async function executeSessionPatchMutations(params: {
                 };
                 const applyGroup = createSessionPatchGroupWriter({
                   store: groupStore,
-                  targets: group,
                   followSharingRegistration: params.followSharingRegistration,
-                  patch: first.fullPatch,
+                  targets: group,
                   project: projectGroup,
                   timing: groupTiming,
                 });

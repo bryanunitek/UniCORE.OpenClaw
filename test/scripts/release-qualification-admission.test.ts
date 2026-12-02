@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import { expectDefined } from "@openclaw/normalization-core";
 import { expect, it } from "vitest";
-import { resolveReleaseQualificationScope } from "../../scripts/full-release-validation-policy.mjs";
 import {
   buildQualificationAdmissionRequest,
   resolveQualificationAdmissionDescriptor,
   revalidateQualificationAdmissionAuthority,
+  verifyReleaseQualificationOperators,
   semanticQualificationInputs,
   QUALIFICATION_ADMISSION_WORKFLOW,
 } from "../../scripts/release-qualification-admission.mjs";
@@ -15,22 +15,6 @@ import {
   request,
   fixture,
 } from "./release-qualification-admission.test-support.js";
-
-it("exports the scope resolver consumed by FRV source resolution", () => {
-  expect(
-    resolveReleaseQualificationScope({
-      targetVersion: "2026.11.8",
-      targetContextRef: "release/2026.11.8",
-      releaseProfile: "stable",
-      runReleaseSoak: "true",
-      rerunGroup: "all",
-    }),
-  ).toMatchObject({
-    coveragePolicy: "npm-stable-v1",
-    ciReleaseScope: "npm-stable",
-    skipPackageTelegramE2e: false,
-  });
-});
 
 it("rejects a Q revision without its ledger", () => {
   expect(() => fixture(false, { missingLedger: true })).toThrow("HTTP 404");
@@ -223,6 +207,26 @@ it("refuses changed archive bytes and UTF-8 archive adapters", () => {
     /archive bytes/,
   );
   expect(() => f.verify(f.selected.inputs, () => new Uint8Array(0))).toThrow(/archive bytes/);
+});
+
+it.each([false, true])("reads each distinct operator grant once (distinct=%s)", (distinct) => {
+  const actor = { id: 91, login: "release-operator", type: "User" };
+  const triggering = distinct ? { ...actor, id: 92, login: "release-trigger" } : { ...actor };
+  const calls: string[] = [];
+  const runGh = (args: string[]) => {
+    calls.push(args[1]!);
+    return JSON.stringify({
+      permission: "write",
+      user: args[1]!.includes("release-trigger") ? triggering : actor,
+    });
+  };
+  expect(
+    verifyReleaseQualificationOperators("openclaw/openclaw", actor, triggering, runGh),
+  ).toEqual({
+    operator: { id: actor.id, login: actor.login },
+    triggeringOperator: { id: triggering.id, login: triggering.login },
+  });
+  expect(calls).toHaveLength(distinct ? 2 : 1);
 });
 
 it("revalidates current authority without reacquiring immutable evidence (protected)", () => {

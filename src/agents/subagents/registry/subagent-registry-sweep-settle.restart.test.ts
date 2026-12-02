@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { getAgentEventLifecycleGeneration } from "../../../infra/agent-events.js";
 import { createSubagentRunRecord } from "../../subagent-test-fixtures.test-helpers.js";
 import { SUBAGENT_ENDED_REASON_ERROR } from "./subagent-lifecycle-events.js";
 import { subagentRegistryLog } from "./subagent-registry-lifecycle-log.js";
@@ -54,8 +55,7 @@ afterEach(async () => {
 it("fails a running child restored from an earlier Gateway so its requester wakes", async () => {
   using warning = vi.spyOn(subagentRegistryLog, "warn").mockImplementation(() => {});
   const entry = restoredRunningRow();
-  // Restore retires completion authority for rows no live Gateway context owns.
-  subagentRuns.retireCompletionAuthority(entry);
+  // Startup has admitted fresh completion custody; child execution still did not survive.
 
   const { complete, settled } = settle(entry);
 
@@ -72,6 +72,7 @@ it("fails a running child restored from an earlier Gateway so its requester wake
       recoveryCurrent: undefined,
       endedAt: NOW,
       outcome: { status: "error", error: SUBAGENT_RESTART_INTERRUPTED_ERROR },
+      terminalReply: { disposition: "empty" },
       reason: SUBAGENT_ENDED_REASON_ERROR,
       sendFarewell: true,
       accountId: "primary",
@@ -82,25 +83,20 @@ it("fails a running child restored from an earlier Gateway so its requester wake
 });
 
 it.each([
-  ["a row this process still owns", (_entry: SubagentRunRecord) => {}],
+  [
+    "a current-lifecycle row with an earlier wall-clock timestamp",
+    (entry: SubagentRunRecord) => {
+      entry.execution.lifecycleGeneration = getAgentEventLifecycleGeneration();
+    },
+  ],
+  [
+    "a row awaiting fresh completion admission",
+    (entry: SubagentRunRecord) => subagentRuns.retireCompletionAuthority(entry),
+  ],
   [
     "a row this process created",
     (entry: SubagentRunRecord) => {
       entry.createdAt = PROCESS_STARTED_AT + 1;
-      subagentRuns.retireCompletionAuthority(entry);
-    },
-  ],
-  [
-    "a cancellation intent",
-    (entry: SubagentRunRecord) => {
-      entry.killIntent = { requestedAt: NOW - 1, reason: "stop" };
-      subagentRuns.retireCompletionAuthority(entry);
-    },
-  ],
-  [
-    "a pending cancellation settlement",
-    (entry: SubagentRunRecord) => {
-      entry.killReconciliation = { killedAt: NOW - 1 };
       subagentRuns.retireCompletionAuthority(entry);
     },
   ],

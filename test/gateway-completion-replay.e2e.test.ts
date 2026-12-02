@@ -53,17 +53,7 @@ describe("Gateway completed requester replay", () => {
       const instance = await createOpenClawTestInstance({
         name: "gateway-completion-replay",
         config: createConfig(model.url),
-        env: {
-          OPENCLAW_SKIP_PROVIDERS: undefined,
-          OPENCLAW_TEST_MINIMAL_GATEWAY: undefined,
-          // Only the owned loopback provider is direct; external proxy routing is preserved.
-          NO_PROXY: [process.env.no_proxy ?? process.env.NO_PROXY, "127.0.0.1", "localhost", "::1"]
-            .filter(Boolean)
-            .join(","),
-          no_proxy: [process.env.no_proxy ?? process.env.NO_PROXY, "127.0.0.1", "localhost", "::1"]
-            .filter(Boolean)
-            .join(","),
-        },
+        env: { OPENCLAW_SKIP_PROVIDERS: undefined, OPENCLAW_TEST_MINIMAL_GATEWAY: undefined },
       });
       instances.push(instance);
       instance.state.applyEnv();
@@ -105,9 +95,7 @@ describe("Gateway completed requester replay", () => {
               (row) => row.task === CHILD_TASK,
             );
             expect(entry?.delivery).toMatchObject({
-              status: "suspended",
-              suspendedReason: "permanent_failure",
-              lastDropReason: "message_tool_delivery_missing",
+              status: "delivered",
             });
           },
           { timeout: 30_000 },
@@ -126,7 +114,6 @@ describe("Gateway completed requester replay", () => {
       )!;
       expect(before.execution.outcome).toMatchObject({ status: "ok" });
       expect(before.completion?.resultText).toBe("CHILD_REPLAY_RESULT");
-      expect(before.delivery?.payload).toBeDefined();
       expect(before.requesterSettleWake).toBeUndefined();
       closeOpenClawStateDatabaseForTest();
       expect(loadSubagentRegistryFromSqlite().get(before.runId)?.delivery).toEqual(before.delivery);

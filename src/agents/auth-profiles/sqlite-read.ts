@@ -3,23 +3,28 @@ import { isMainThread, MessagePort } from "node:worker_threads";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { Result } from "@openclaw/normalization-core/result";
 import { cloneEnvWithPlatformSemantics } from "../../config/config-env-vars.js";
-import { getDatabaseEngineInput } from "../../infra/database-engine/context.js";
+import {
+  getDatabaseEngineSelection,
+  withDatabaseEngineSelection,
+} from "../../infra/database-engine/context.js";
 import { captureSqliteAuthSchema } from "../../infra/sqlite-readonly-auth-schema.js";
 import { runSqliteReadOnlyWorker } from "../../infra/sqlite-readonly-worker.js";
+import { getArtifactPreservingSqliteRead } from "../../infra/sqlite-snapshot-source.js";
 import {
   inspectDatabasePathIdentity,
   type DatabasePathIdentity,
 } from "../../infra/sqlite-worker-identity.js";
 import { createSqliteWorkerOperationAdmission } from "../../infra/sqlite-worker-operation-admission.js";
+import { withFreshOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly-open.js";
 import {
   registerOpenClawAgentDatabaseAsyncResource,
   registerOpenClawAgentDatabaseReadCandidateResource,
 } from "../../state/openclaw-agent-db-resources.js";
-import { captureOpenClawAgentDatabaseExecution } from "../../state/openclaw-agent-execution.js";
+import { captureOpenClawAgentDatabaseExecutionAsync } from "../../state/openclaw-agent-execution.js";
 import { registerOpenClawStateDatabaseAsyncResource } from "../../state/openclaw-state-db-cache.js";
 import {
   executeExistingOpenClawStateRead,
-  getActiveOpenClawStateDatabaseReadSnapshot,
+  hasActiveOpenClawStateDatabaseReadSnapshot,
   isArtifactPreservingStateRead,
 } from "../../state/openclaw-state-db-readonly.js";
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
@@ -34,6 +39,7 @@ import {
 import { captureAuthProfileFileIdentityAsync } from "./file-state.js";
 import { mergePersistedAuthProfileState } from "./persisted.js";
 import { runtimeAuthProfileRowsCache } from "./runtime-persisted-rows.js";
+import { readAuthProfileRows } from "./sqlite-json.js";
 import { resolveAuthProfileDatabaseOwnerIdAsync } from "./sqlite.js";
 import { AuthProfileStoreUnreadableError } from "./store-unreadable-error.js";
 import { receiveAuthProfileUpdateValue } from "./store-update-transfer.js";
@@ -86,6 +92,7 @@ export async function prepareAgentAuthProfileRowsRead(options: {
 }): Promise<{
   readonly agentId: string;
   identity: string | undefined;
+  readonly databaseIdentity: DatabasePathIdentity | undefined;
   source: AuthProfileReadSource;
   captureCredentialAuthority: (
     profileId: string | undefined,
@@ -97,7 +104,9 @@ export async function prepareAgentAuthProfileRowsRead(options: {
 }> {
   const databasePath = path.resolve(options.databasePath);
   const env = cloneEnvWithPlatformSemantics(options.env);
-  const postgres = getDatabaseEngineInput("agent") !== undefined;
+  const selection = getDatabaseEngineSelection();
+  const postgres =
+    selection?.effectiveEngines.agent === "postgres" ? selection.postgres : undefined;
   let captured: Result<OpenClawStateWorkerContext, unknown> = (() => {
     try {
       return {
@@ -108,11 +117,22 @@ export async function prepareAgentAuthProfileRowsRead(options: {
       return { ok: false, error };
     }
   })();
+  const maintenance = captured.ok ? captured.value.maintenanceScope : undefined;
+  const runMaintenanceRead =
+    maintenance?.ownsSchemaMaintenance && selection && postgres
+      ? <T>(read: () => T) =>
+          maintenance.run(() =>
+            withDatabaseEngineSelection(
+              { ...selection, postgres: { ...postgres, readOnly: true } },
+              read,
+            ),
+          )
+      : undefined;
   // Discovered candidates pin the read to their captured physical file.
   const uncached =
     options.databaseIdentity !== undefined ||
     isArtifactPreservingStateRead() ||
-    (captured.ok && Boolean(captured.value.maintenanceScope));
+    Boolean(maintenance);
   let fileState: Awaited<ReturnType<typeof captureAuthProfileFileIdentityAsync>> | undefined;
   let identity: DatabasePathIdentity | undefined;
   const controller = new AbortController();
@@ -203,17 +223,19 @@ export async function prepareAgentAuthProfileRowsRead(options: {
     if (!identity.key.startsWith("file:")) {
       return missing;
     }
+    const inspection = getArtifactPreservingSqliteRead(databasePath);
     const rows = postgres
       ? await readAgentAuthProfileRows(
-          { databasePath, agentId, env },
+          { path: databasePath, agentId, env },
           assertCurrent,
           controller.signal,
+          runMaintenanceRead,
         )
-      : await runSqliteReadOnlyWorker(databasePath, {
+      : await runSqliteReadOnlyWorker(inspection?.canonicalPath ?? databasePath, {
           mode: "auth-profile-rows",
-          source: "canonical",
-          expectedIdentity: identity.key,
-          expectedBirthtime: identity.birthtime,
+          source: inspection ? "snapshot" : "canonical",
+          expectedIdentity: inspection?.key ?? identity.key,
+          expectedBirthtime: inspection ? inspection.birthtime : identity.birthtime,
           env,
           signal: controller.signal,
         });
@@ -268,7 +290,7 @@ export async function prepareAgentAuthProfileRowsRead(options: {
     !revoked &&
     isMainThread &&
     !uncached &&
-    !getActiveOpenClawStateDatabaseReadSnapshot({ env })
+    !hasActiveOpenClawStateDatabaseReadSnapshot({ env })
       ? runtimeAuthProfileRowsCache.prepare(
           databasePath,
           {
@@ -288,6 +310,7 @@ export async function prepareAgentAuthProfileRowsRead(options: {
   return {
     agentId,
     identity: identity && `${identity.key}:${identity.birthtime ?? ""}`,
+    databaseIdentity: identity,
     get source() {
       return (source ??= {
         kind: "agent",
@@ -321,15 +344,22 @@ export async function prepareAgentAuthProfileRowsRead(options: {
 }
 
 async function readAgentAuthProfileRows(
-  options: { databasePath: string; agentId: string; env: NodeJS.ProcessEnv },
+  options: { path: string; agentId: string; env: NodeJS.ProcessEnv },
   assertCurrent: () => void,
   signal: AbortSignal,
+  runMaintenanceRead?: <T>(read: () => T) => T,
 ): Promise<AuthProfileRowRead> {
-  const execution = captureOpenClawAgentDatabaseExecution({
-    agentId: options.agentId,
-    path: options.databasePath,
-    env: options.env,
-  });
+  if (runMaintenanceRead) {
+    return runMaintenanceRead(() => {
+      const result = withFreshOpenClawAgentDatabaseReadOnly(
+        ({ db }) => readAuthProfileRows(db, options.path, "agent"),
+        options,
+        { snapshot: true },
+      );
+      return result.found ? result.value : missing;
+    });
+  }
+  const execution = await captureOpenClawAgentDatabaseExecutionAsync(options);
   let rows: AuthProfileRowRead | undefined;
   try {
     const result = await execution.runExisting(
@@ -416,7 +446,7 @@ export async function readSharedAuthProfileRows(
     !isMainThread ||
     artifactPreserving ||
     context.maintenanceScope ||
-    getActiveOpenClawStateDatabaseReadSnapshot({ env: context.environment })
+    hasActiveOpenClawStateDatabaseReadSnapshot({ env: context.environment })
   ) {
     return read();
   }
@@ -530,7 +560,7 @@ export async function readPersonalCatalogProfiles(
 ): Promise<PersonalCatalogProfiles> {
   const reply = await executeExistingOpenClawStateRead(
     { path: context.admission.databasePath, env: context.environment },
-    { type: "userModelAccounts.catalog", selection },
+    { type: "userModelAccounts.catalog", selection: { ...selection } },
     { context, current: true, preferIndependentWarmRead: true },
   );
   context.admission.assertCurrent();

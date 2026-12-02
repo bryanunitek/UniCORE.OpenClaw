@@ -19,7 +19,7 @@ export function makeStoredZip(files: Record<string, string | Buffer>): Buffer {
 
   for (const [name, contents] of Object.entries(files)) {
     const nameBuffer = Buffer.from(name, "utf8");
-    const contentsBuffer = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
+    const contentsBuffer = Buffer.isBuffer(contents) ? contents : Buffer.from(contents, "utf8");
     const checksum = crc32(contentsBuffer);
     const localHeader = Buffer.concat([
       u32(0x04034b50),

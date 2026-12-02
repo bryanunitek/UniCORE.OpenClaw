@@ -32,7 +32,11 @@ export function readStoredDeviceIdentity(
   );
 }
 
-/** Inspection cannot settle import claims or initialize local credential state. */
+/**
+ * Inspection cannot settle import claims or initialize local credential state, and reads
+ * under a shared lock, so an open credential write transaction neither blocks it nor is
+ * blocked by it.
+ */
 export function readStoredDeviceIdentityReadOnly(
   options: DeviceIdentityStoreOptions = {},
 ): StoredDeviceIdentity | null {
@@ -44,7 +48,7 @@ export function readStoredDeviceIdentityReadOnly(
         kind: "identity.read",
         identity_key: identityKey,
       },
-      { readOnly: true },
+      { inspect: true },
     ),
   );
 }
@@ -64,23 +68,4 @@ export function insertStoredDeviceIdentityIfAbsent(
     throw new Error(`Client credential owner did not persist identity "${identityKey}".`);
   }
   return stored;
-}
-
-/** Doctor preserves valid key bytes and only replaces irreparable identities. */
-export function repairInvalidStoredDeviceIdentity(
-  candidate: StoredDeviceIdentity,
-  options: DeviceIdentityStoreOptions = {},
-): { repaired: boolean; rotated: boolean } {
-  const { identityKey } = resolveDeviceIdentityStore(options);
-  const result = runClientCredentialOperation(resolveDeviceIdentityEnvironment(options), {
-    kind: "identity.repair",
-    identity: storedDeviceIdentityToRow(identityKey, candidate),
-  });
-  if (result.kind !== "identityRepair") {
-    throw new Error("Client credential owner returned an unexpected repair result.");
-  }
-  return {
-    repaired: result.repaired,
-    rotated: result.rotated,
-  };
 }

@@ -3,7 +3,6 @@ import { expect, it, vi } from "vitest";
 import { runWithAgentToolExecutionContext } from "../../../packages/agent-core/src/tool-execution-context.js";
 import { ErrorCodes } from "../../../packages/gateway-protocol/src/index.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
-import { clearSessionResetRuntimeState } from "../../auto-reply/reply/session-reset-cleanup.js";
 import { getRuntimeConfig, setRuntimeConfigSnapshot } from "../../config/config.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import {
@@ -22,14 +21,15 @@ import {
   invalidateGatewayDeviceRevocation,
 } from "../../gateway/device-revocation.js";
 import { errorShapeFromError } from "../../gateway/error-shape.js";
-import { captureGatewayOperatorRunAuthority } from "../../gateway/operator-run-authority.js";
+import { prepareGatewayOperatorRunAuthority } from "../../gateway/operator-run-authority.js";
+import { captureOperatorToolGatewayContinuationContext } from "../../gateway/server-plugin-in-process-dispatch.js";
 import {
   createContext,
   createOperatorClient,
 } from "../../gateway/server-plugin-in-process-dispatch.test-support.js";
 import { PluginInstance, type PluginReplacementOutcome } from "../../plugins/plugin-instance.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
-import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
+import { withPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
 import { createReplyTurnParticipants } from "../../sessions/session-controller.tool-authority.js";
 import { resolveIncognitoOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
@@ -45,6 +45,12 @@ import { captureRequesterOrigin } from "../requester-origin.js";
 import * as sandboxRuntime from "../sandbox/runtime-status.js";
 import { createSubagentRunRecord } from "../subagent-test-fixtures.test-helpers.js";
 import { subagentRuns } from "../subagents/registry/subagent-registry-memory.js";
+import { adoptSubagentRunForRequesterTurnInRuns } from "../subagents/registry/subagent-registry-requester-yield.js";
+import { settleUnreachableYieldedSubagentRun } from "../subagents/registry/subagent-registry-sweep-settle.js";
+import {
+  bindSubagentRunRuntimeKey,
+  copySubagentRunRuntimeOwner,
+} from "../subagents/registry/subagent-run-generation.js";
 import { isSubagentEnvelopeSession } from "../subagents/spawn/subagent-capabilities.js";
 import { isSubagentSessionFromEntry } from "../subagents/spawn/subagent-depth-policy.js";
 import * as capabilityStore from "../subagents/spawn/subagent-session-store.js";
@@ -60,6 +66,7 @@ import * as handoff from "./session-tool-handoff.js";
 import {
   createSelfHeldSendRetainer,
   hasRetainedSessionSendForSubagent,
+  stopRetainedSessionSends,
 } from "./sessions-send-self-hold.js";
 import * as delivery from "./sessions-send-tool.delivery.js";
 import * as input from "./sessions-send-tool.input.js";
@@ -112,18 +119,18 @@ async function refuseSelfHeldAdmission(cause: unknown) {
 }
 
 it.each([
-  [true, false, false, false, "active"],
-  [false, false, false, false, "active"],
-  [false, true, false, false, "active"],
-  [false, false, true, false, "active"],
-  [false, false, false, true, "active"],
-  [false, false, true, false, "aborted"],
-  [false, false, true, false, "released"],
-  [false, false, true, false, "revoked"],
+  [true, false, false, "live"],
+  [false, false, false, "live"],
+  [false, true, false, "live"],
+  [false, false, true, "live"],
+  [false, false, true, "cancelled"],
+  [false, false, true, "revoked"],
+  [false, false, true, "released"],
+  [false, false, true, "replaced"],
 ] as const)(
-  "classifies the real factory caller before retention (parent-owned=%s, unobserved async=%s, implicit resume=%s, target successor=%s, handoff=%s)",
-  async (parentOwned, unobserved, implicitResume, successor, lifetime) =>
-    withOpenClawTestState({ scenario: "minimal" }, async () => {
+  "classifies the real factory caller before retention (parent-owned=%s, unobserved async=%s, implicit resume=%s, handoff=%s)",
+  async (parentOwned, unobserved, implicitResume, handoffState) =>
+    withOpenClawTestState({ scenario: "minimal", prepareProfileCatalog: true }, async () => {
       const config: OpenClawConfig = {
         agents: { ownership: "explicit", entries: { main: {} } },
         tools: { sessions: { visibility: "all" } },
@@ -154,11 +161,12 @@ it.each([
         ...(implicitResume ? { spawnedBy: sourceKey, parentSessionId: sourceId } : {}),
       });
       if (implicitResume) {
-        // A paused registry row is fixture input; this test does not claim a registry write.
+        // A previously claimed paused row is fixture input; adoption below binds its live runtime.
         subagentRuns.set(
           "paused-resume",
           createSubagentRunRecord({
             runId: "paused-resume",
+            requesterTurnRunId: "source-run",
             requesterAgentId: "main",
             requesterStorePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
             controllerStorePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
@@ -187,9 +195,38 @@ it.each([
       });
       const handle = createEmbeddedRunHandle({ runId: "source-run" });
       const operation = registerTestEmbeddedRun(sourceId, handle, sourceKey, undefined, "main");
+      const captureCompletion = () => {
+        const context = createContext();
+        context.resolveGatewayContext = () => context;
+        const client = createOperatorClient({ profileName: "sender", scopes: ["operator.write"] });
+        return withPluginRuntimeGatewayRequestScope(
+          { client, context, resolveGatewayContext: () => context, isWebchatConnect: () => false },
+          () => captureOperatorToolGatewayContinuationContext(),
+        );
+      };
+      if (implicitResume) {
+        const completion = await captureCompletion();
+        assert(completion);
+        const child = subagentRuns.get("paused-resume");
+        assert(child);
+        child.delivery = { status: "pending" };
+        child.waitForMessage = true;
+        subagentRuns.bindCompletionAuthority(child, completion);
+        expect(
+          await adoptSubagentRunForRequesterTurnInRuns({
+            expected: child,
+            requesterSessionKey: sourceKey,
+            requesterAgentId: "main",
+            requesterTurnRunId: "source-run",
+            requesterRunInstance: createOperationalRunInstanceRef("source-run"),
+            assertCurrent() {},
+            runs: subagentRuns,
+          }),
+        ).toMatchObject({ runId: "paused-resume" });
+      }
       const onYield = vi.fn();
-      const handoffAbort = new AbortController();
-      let handoffCurrent = true;
+      const cancellation = new AbortController();
+      const assertHandoffCurrent = vi.fn(() => {});
       let releaseWork: (() => void) | undefined;
       let work: Parameters<typeof handoff.handoffSessionTool>[0] | undefined;
       const timeout = vi.spyOn(input, "readSessionsSendTimeout");
@@ -197,13 +234,10 @@ it.each([
         .spyOn(handoff, "handoffSessionTool")
         .mockImplementation(async (params) => {
           work = params;
+          // Transport/handoff are ports; retain the real send owner's live scope before yielding.
           releaseWork = params.retainWork?.({
-            signal: handoffAbort.signal,
-            assertCurrent: () => {
-              if (!handoffCurrent) {
-                throw new Error("Handoff revoked");
-              }
-            },
+            signal: cancellation.signal,
+            assertCurrent: assertHandoffCurrent,
           });
           await params.onYield?.("fixture handoff admitted");
           return jsonResult({ status: "started", async: true, message: "fixture handoff started" });
@@ -216,6 +250,14 @@ it.each([
         .mockImplementation(async () => {
           try {
             assertPreparedModelRuntimeAdmissionCanWait();
+            if (implicitResume) {
+              const child = subagentRuns.get("paused-resume");
+              assert(child);
+              expect(hasRetainedSessionSendForSubagent(child)).toBe(true);
+              // Stopping another chat must not prune this in-flight replay from the owner.
+              stopRetainedSessionSends({ agentId: "main", sessionKeys: ["other-chat"] }, "reset");
+              expect(hasRetainedSessionSendForSubagent(child)).toBe(true);
+            }
             effect();
             return { status: "accepted", runId: "resumed", taskRunId: "paused-resume" };
           } catch (error) {
@@ -281,12 +323,63 @@ it.each([
               }
             : { status: "started", retained: { acceptance: "not_accepted" } },
         );
-        if (successor) {
-          await replaceSessionEntry(target, {
-            sessionId: "compacted-target-session",
-            lifecycleRevision: "compacted-target-revision",
-            updatedAt: 2,
+        if (implicitResume) {
+          subagentRuns.recordRequesterCompletion(sourceKey, "main", "source-run");
+          await upsertSessionEntryCore(
+            { agentId: "main", sessionKey: sourceKey },
+            {
+              status: "done",
+              lastRunId: "source-run",
+            },
+          );
+          let child = subagentRuns.get("paused-resume");
+          assert(child);
+          expect(subagentRuns.getRequesterCompletion(child)).toEqual({
+            runId: "source-run",
+            ended: true,
           });
+          expect(hasRetainedSessionSendForSubagent(child)).toBe(true);
+          expect(
+            hasRetainedSessionSendForSubagent(copySubagentRunRuntimeOwner(child, { ...child })),
+          ).toBe(true);
+          if (handoffState === "cancelled") {
+            cancellation.abort(new Error("Stopped"));
+          } else if (handoffState === "revoked") {
+            assertHandoffCurrent.mockImplementation(() => {
+              throw new Error("Requester authority revoked");
+            });
+          } else if (handoffState === "released") {
+            releaseWork?.();
+          } else if (handoffState === "replaced") {
+            // Identical durable identity is not the same host incarnation after adoption.
+            const replacement = { ...child };
+            bindSubagentRunRuntimeKey(replacement, {});
+            subagentRuns.set(child.runId, replacement);
+            const completion = await captureCompletion();
+            assert(completion);
+            subagentRuns.bindCompletionAuthority(
+              replacement,
+              completion,
+              createOperationalRunInstanceRef("source-run"),
+              { runId: "source-run" },
+            );
+            subagentRuns.recordRequesterCompletion(sourceKey, "main", "source-run");
+            child = replacement;
+          }
+          expect(hasRetainedSessionSendForSubagent(child)).toBe(handoffState === "live");
+          const complete = vi.fn(async () => {});
+          expect(
+            await settleUnreachableYieldedSubagentRun({
+              runId: child.runId,
+              entry: child,
+              complete,
+            }),
+          ).toBe(handoffState !== "live");
+          expect(complete).toHaveBeenCalledTimes(handoffState === "live" ? 0 : 1);
+          if (handoffState !== "live") {
+            expect(effect).not.toHaveBeenCalled();
+            return;
+          }
         }
         release();
         consumer.release();
@@ -301,21 +394,6 @@ it.each([
         expect(effect).not.toHaveBeenCalled();
         expect(dispatch).toHaveBeenCalledOnce();
         if (implicitResume) {
-          const child = subagentRuns.get("paused-resume");
-          assert(child);
-          expect(hasRetainedSessionSendForSubagent(child)).toBe(true);
-          // Equal metadata without the in-process owner is a different incarnation.
-          expect(hasRetainedSessionSendForSubagent({ ...child })).toBe(false);
-          if (lifetime === "aborted") {
-            handoffAbort.abort();
-          } else if (lifetime === "released") {
-            releaseWork?.();
-          } else if (lifetime === "revoked") {
-            handoffCurrent = false;
-          }
-          expect(hasRetainedSessionSendForSubagent(child)).toBe(lifetime === "active");
-        }
-        if ((implicitResume || successor) && lifetime === "active") {
           assert(work?.run);
           const replayed = await withGatewayToolCallerIdentity(caller, () =>
             work!.run!({
@@ -324,20 +402,17 @@ it.each([
             }),
           );
           expect(replayed, JSON.stringify(replayed)).toMatchObject({
-            outcomes: [
-              implicitResume
-                ? { status: "accepted", mode: "resume", completion: "task" }
-                : { status: "accepted" },
-            ],
+            outcomes: [{ status: "accepted", mode: "resume", completion: "task" }],
           });
-          if (implicitResume) {
-            expect(timeout.mock.calls.at(-1)).toEqual([
-              expect.objectContaining({ mode: "resume", timeoutSeconds: 0, watch: undefined }),
-              "resume",
-            ]);
-          }
+          expect(timeout.mock.calls.at(-1)).toEqual([
+            expect.objectContaining({ mode: "resume", timeoutSeconds: 0, watch: undefined }),
+            "resume",
+          ]);
           expect(effect).toHaveBeenCalledOnce();
           expect(dispatch).toHaveBeenCalledTimes(2);
+          const child = subagentRuns.get("paused-resume");
+          assert(child);
+          expect(hasRetainedSessionSendForSubagent(child)).toBe(false);
           for (const invalid of [{ timeoutSeconds: 1 }, { watch: true }]) {
             await expect(
               withGatewayToolCallerIdentity(caller, () =>
@@ -355,11 +430,6 @@ it.each([
             ).rejects.toThrow("admission only");
           }
           expect(dispatch).toHaveBeenCalledTimes(2);
-          if (implicitResume) {
-            expect(hasRetainedSessionSendForSubagent(subagentRuns.get("paused-resume")!)).toBe(
-              false,
-            );
-          }
         }
       } finally {
         releaseWork?.();
@@ -379,11 +449,6 @@ it.each([
 
 // Handoff/opaque replay are ports here; the guard fact, batch and policy state machine are real.
 it.each([
-  "target-reset",
-  "target-delete",
-  "target-reset-preparation",
-  "target-other-store",
-  "target-other-agent",
   "uncertain",
   "policy-denied",
   "sender-denied",
@@ -403,6 +468,7 @@ it.each([
   "entered-error",
   "different-requester",
   "handoff-failure",
+  "target-reset",
 ] as const)("settles retained send at the %s boundary without a second replay", async (boundary) =>
   withOpenClawTestState({ scenario: "minimal" }, async (state) => {
     const currentness = /sandbox-(preparation|admission|effect|known-result|stable)-/.test(
@@ -458,19 +524,6 @@ it.each([
         const result = await classify(params, authority, consume);
         if (boundary.startsWith("sandbox-admission-")) {
           await removeOptOut();
-        }
-        if (boundary === "target-reset-preparation") {
-          clearSessionResetRuntimeState(["agent:main:target"], {
-            cause: "reset",
-            agentId: "main",
-            sessionKey: "agent:main:target",
-            controllerTarget: captureSessionTarget({
-              storeScope: "/fixture/store",
-              sessionKey: "agent:main:target",
-              agentId: "main",
-            }),
-            assertCurrent() {},
-          });
         }
         return result;
       });
@@ -540,7 +593,7 @@ it.each([
         sessionKey: "agent:main:target",
         targetAgentId: "main",
         storePath: "/fixture/store",
-        targetRun: null,
+        hadTask: false,
         requesterParentOwned: false,
       };
       const call = (origin: string) =>
@@ -580,23 +633,6 @@ it.each([
           selfHold: { why: "different-requester" },
         });
         expect(handoffs).toHaveBeenCalledOnce();
-      }
-      if (
-        ["target-reset", "target-delete", "target-other-store", "target-other-agent"].includes(
-          boundary,
-        )
-      ) {
-        clearSessionResetRuntimeState([send.sessionKey], {
-          cause: boundary === "target-reset" ? "reset" : "deleted",
-          agentId: boundary === "target-other-agent" ? "other" : "main",
-          controllerTarget: captureSessionTarget({
-            storeScope: boundary === "target-other-store" ? "/fixture/other" : send.storePath,
-            sessionKey: send.sessionKey,
-            agentId: "main",
-          }),
-          sessionKey: send.sessionKey,
-          assertCurrent() {},
-        });
       }
       release();
       consumer.release();
@@ -655,25 +691,17 @@ it.each([
         ["policy-denied", "sender-denied", "sandbox-denied", "sandbox-enabled"].includes(boundary);
       assert(work?.run);
       const scope = { signal: new AbortController().signal, assertCurrent: () => {} };
-      const replayResult = await work.run(scope);
-      if (
-        boundary === "target-reset" ||
-        boundary === "target-delete" ||
-        boundary === "target-reset-preparation"
-      ) {
-        expect(replayResult).toEqual({
-          outcomes: [
-            {
-              runId: "original-send",
-              status: "not_delivered",
-              stopCause: boundary === "target-delete" ? "deleted" : "reset",
-            },
-          ],
+      if (boundary === "target-reset") {
+        // Reset stops the held send by its chat key; nothing compares the target's revision.
+        stopRetainedSessionSends({ agentId: "main", sessionKeys: ["agent:main:target"] }, "reset");
+        expect(await work.run(scope)).toEqual({
+          outcomes: [{ runId: "original-send", status: "not_delivered", stopCause: "reset" }],
         });
-        expect(replay).not.toHaveBeenCalled();
         expect(await work.run(scope)).toEqual({ outcomes: [] });
+        expect(replay).not.toHaveBeenCalled();
         return;
       }
+      const replayResult = await work.run(scope);
       expect(replayResult, JSON.stringify(replayResult)).toMatchObject({
         outcomes: [
           {
@@ -755,7 +783,7 @@ it.each([false, true])(
             undefined,
             { isCurrent: () => true, subscribe: () => () => {} },
           );
-          const source = await captureGatewayOperatorRunAuthority({
+          const source = await prepareGatewayOperatorRunAuthority({
             client,
             context,
             hasCurrentClientAuthority: device.isCurrent,
@@ -765,7 +793,7 @@ it.each([false, true])(
             sessionKey,
             operatorProfileId: source.authority.profileId,
           });
-          return { source, device, origin };
+          return { client, source, device, origin };
         }),
       );
       const [alice, bob] = people;
@@ -838,7 +866,7 @@ it.each([false, true])(
                     sessionKey: "agent:main:target",
                     targetAgentId: "main",
                     storePath: "/fixture/store",
-                    targetRun: null,
+                    hadTask: false,
                     requesterParentOwned: false,
                   },
                   id,
@@ -862,14 +890,19 @@ it.each([false, true])(
         );
         expect(handoffs).toHaveBeenCalledOnce();
         invalidateGatewayDeviceRevocation(context, "bob", "operator");
-        expect(() => bob.source.authority.assertCurrent()).toThrow();
-        expect(() => alice.source.authority.assertCurrent()).not.toThrow();
+        await expect(
+          prepareGatewayOperatorRunAuthority({
+            client: bob.client,
+            context,
+            hasCurrentClientAuthority: bob.device.isCurrent,
+          }),
+        ).rejects.toThrow("Gateway request could not start. Reconnect and try again.");
         release();
         consumer.release();
         settled.resolve({ kind: "applied", committed: true, unavailablePluginIds: [] });
         assert(work?.run && selected);
-        // Handoff is a port here, not a full Gateway authorization proof. Its captured
-        // participant source is real and still fences the actual retainer replay.
+        // Handoff is a port here, not a full Gateway authorization proof. Replay
+        // retains the admitted participant rather than widening to another user.
         const replayResult = await work.run({
           signal: new AbortController().signal,
           assertCurrent: selected.assertCurrent,

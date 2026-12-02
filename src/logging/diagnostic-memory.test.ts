@@ -94,6 +94,7 @@ describe("diagnostic memory", () => {
     // Cumulative Worker history survives earlier test files even when no Worker remains alive.
     vi.spyOn(workerMemory, "sampleTrackedWorkerMemory").mockReturnValue({
       workerCount: 0,
+      sqliteReaderMetrics: [],
       postgresBridgeCount: 0,
       postgresPoolSelfRootCount: 0,
       workerHeapSampledCount: 0,
@@ -129,7 +130,7 @@ describe("diagnostic memory", () => {
     const readFile = vi
       .spyOn(fs, "readFile")
       .mockResolvedValue("Name:\topenclaw\nVmRSS:\t9000 kB\nRssAnon:\t1234 kB\nVmSwap:\t0 kB\n");
-    const sampleMemory = createDiagnosticMemorySampler(() => true);
+    const { sampleMemory } = createDiagnosticMemorySampler(() => true);
     sampleMemory(true);
     await flushDiagnosticEvents();
     expect(events[0]).toMatchObject({
@@ -180,7 +181,7 @@ describe("diagnostic memory", () => {
       const pending = Promise.withResolvers<string>();
       vi.spyOn(fs, "readFile").mockReturnValue(pending.promise);
       startDiagnosticStabilityRecorder();
-      createDiagnosticMemorySampler(() => true)(true);
+      createDiagnosticMemorySampler(() => true).sampleMemory(true);
       expect(events).toEqual([]);
       clock.mockReturnValue(1750);
       vi.setSystemTime(new Date("2026-04-22T11:00:00.000Z"));
@@ -206,7 +207,7 @@ describe("diagnostic memory", () => {
     vi.spyOn(process, "uptime").mockReturnValue(0.123);
     const readFile = vi.spyOn(fs, "readFile").mockResolvedValue("RssAnon:\t1234 kB\n");
     let current = true;
-    const sampleMemory = createDiagnosticMemorySampler(() => current);
+    const { sampleMemory } = createDiagnosticMemorySampler(() => current);
     vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
     sampleMemory(true);
     expect(readFile).not.toHaveBeenCalled();
@@ -410,38 +411,79 @@ describe("diagnostic memory", () => {
     );
   });
 
+  it("publishes retirement from the delegated leaf even when native availability describes a decoy", () => {
+    mockProcessPlatform("linux");
+    const native = vi.spyOn(process, "availableMemory").mockReturnValue(10);
+    const retire = vi.fn();
+    const pressure = channel("openclaw.memory.critical");
+    pressure.subscribe(retire);
+    try {
+      const options = {
+        isBunRuntime: false,
+        physicalMemoryBytes: 4000,
+        processMemoryLimitBytes: 1000,
+        heapSizeLimitBytes: 8000,
+        memoryUsage: memoryUsage({}),
+      };
+      const mapped = (usedBytes: number) => () => ({
+        limitBytes: 1000,
+        availableBytes: 1000 - usedBytes,
+      });
+      emitDiagnosticMemorySample(options, false, mapped(10));
+      expect(retire).not.toHaveBeenCalled();
+      native.mockReturnValue(990);
+      emitDiagnosticMemorySample(options, false, mapped(800));
+      emitDiagnosticMemorySample(options, false, mapped(950));
+      expect(retire.mock.calls.map(([critical]) => critical)).toEqual([false, true]);
+      expect(native).not.toHaveBeenCalled();
+    } finally {
+      pressure.unsubscribe(retire);
+    }
+  });
+
   it.each([
-    [200, false],
-    [100, true],
+    [1000, 210, false, false],
+    [1000, 200, true, false],
+    [1000, 100, true, true],
+    [4000, 200, false, false],
   ] as const)(
-    "publishes constrained headroom severity with %i bytes available",
-    (available, critical) => {
+    "reclaims constrained process headroom despite a heap warning: limit=%i available=%i reclaim=%s",
+    (processMemoryLimitBytes, available, reclaim, critical) => {
       mockProcessPlatform("linux");
       vi.spyOn(process, "availableMemory").mockReturnValue(available);
       const pressure = channel("openclaw.memory.critical");
-      const retire = vi.fn();
-      pressure.subscribe(retire);
+      const retireIdle = vi.fn();
+      pressure.subscribe(retireIdle);
       try {
-        emitDiagnosticMemorySample(
-          {
-            isBunRuntime: false,
-            processMemoryLimitBytes: 1000,
-            physicalMemoryBytes: 4000,
-            heapSizeLimitBytes: 1000,
-            memoryUsage: memoryUsage({ heapUsed: 800 }),
-          },
-          false,
-        );
-        expect(retire.mock.calls.map(([severity]) => severity)).toEqual([critical]);
+        const options = {
+          emitSample: false,
+          isBunRuntime: false,
+          processMemoryLimitBytes,
+          physicalMemoryBytes: 4000,
+          heapSizeLimitBytes: 1000,
+          memoryUsage: memoryUsage({ heapUsed: 850 }),
+        };
+        emitDiagnosticMemorySample(options, false);
+        expect(retireIdle).toHaveBeenCalledTimes(reclaim ? 1 : 0);
+        if (reclaim) {
+          expect(retireIdle.mock.calls[0]?.[0]).toBe(critical);
+        }
         expect(events).toEqual([]);
+        emitDiagnosticMemorySample(options);
+        expect(retireIdle).toHaveBeenCalledTimes(reclaim ? 2 : 0);
+        expect(events).toEqual([
+          expect.objectContaining({
+            level: critical ? "critical" : "warning",
+            reason: critical ? "process_memory_threshold" : "heap_threshold",
+          }),
+        ]);
       } finally {
-        pressure.unsubscribe(retire);
+        pressure.unsubscribe(retireIdle);
       }
     },
   );
 
   it.each([
-    ["linux", false, Number.MAX_VALUE, 4000],
     ["linux", false, 0, 4000],
     ["linux", false, 4000, 4000],
     ["linux", false, 8000, 4000],

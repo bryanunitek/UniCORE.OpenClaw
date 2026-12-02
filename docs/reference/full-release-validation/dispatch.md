@@ -85,26 +85,6 @@ compare actual operands: changing the command cannot turn normal admission into 
 
 ## Recover qualification tooling without changing the candidate
 
-### Reuse original packed ClawHub bytes
-
-For an explicitly selected package that never started a publication attempt, the
-release parent accepts `original_clawhub_run_id` and `original_clawhub_run_attempt`.
-These inputs require full-release-validation evidence and cannot be combined with
-`prepared_plugins`, extended-stable, or Docker-only publication. The current approved parent seals
-its exact request, authenticates the entire original admitted roster and pack
-inventory, then selects only packages whose original seal has no attempt ID and
-reports unavailable publication state. A partially executed original publisher
-requires an explicit package selection; its other sealed packages remain excluded.
-
-This path reuses exact original tarballs through the existing prepared-artifact
-planner and authorization owner. It requires an authoritative HTTP 200 absent
-publication state and the normal trusted publisher, rechecks state and authority
-after transfer, and never falls back to repacking or automatically recovering an
-attempt. The parent dispatches the prepared ClawHub child before plugin npm,
-waits for plugin npm prerequisites, rechecks absence, authorizes the child, and
-joins its verified publication before finishing. If no eligible original source
-exists, reconcile the recorded original transaction before retrying.
-
 Use executable tooling recovery only for diagnosed qualification/orchestration
 defects—not product failures or unexplained red jobs. Local controller updates
 cannot retrofit frozen workflows. For an explicitly authorized failed-job grant,
@@ -153,14 +133,11 @@ manually. `--dry-run` previews the tuple, not hosted admission or success.
 
 5. Record new admission and parent run/attempt; require fresh parent success and
    strict verification before publication. Whole-parent reuse keeps exact Q/P.
-   Cross-Q child reuse requires authenticated identical workload closure or a complete
-   ancestor-to-descendant delta confined to the explicit [orchestration-only paths](/reference/full-release-validation/stages).
-   Both routes retain exact C, role, effective inputs, candidate descriptor, receipt,
-   artifact, live-attempt, and producer-Q checks. Current Q grants are reevaluated.
-   Parent workflow and reuse-policy repairs can be combined with ledger updates
-   without repeating unchanged execution. Child workflow, harness, and dependency
-   changes remain subject to workload comparison. Missing evidence or a changed
-   workload requires fresh work, never relabeling.
+   [Cross-Q child reuse](/reference/full-release-validation/stages) keeps exact C,
+   role, effective inputs, candidate descriptor, receipt, artifact, live attempt,
+   and authenticated producer Q. Current Q grants are reevaluated. Tooling and
+   harness changes do not force reruns; set `reuse_evidence=false` to execute the
+   new harness. Missing or invalid evidence requires fresh work, never relabeling.
 
 ### November 2026 plan-cache restoration incident
 
@@ -191,11 +168,10 @@ at original Q=C and exact recorded inputs:
 | Candidate release checks      | `43747437691/1` | `14178081554`       |
 | Independent release checks    | `43744253043/2` | `14177235935`       |
 
-All five must rerun: independent-Q changes shared qualification scripts under
-current conservative closure policy. Original receipts remain historical, not
-cross-Q evidence; later parent-only changes may preserve eligible children after
-strict verification. Existing npm/Docker bytes/receipts are not a qualified new-Q
-bundle. Reacquire/qualify selected stages against unchanged C; preserve coverage,
+At the time, all five needed reruns under the former cross-Q closure rule.
+Under the current rule, assess each receipt against the new parent and reuse only
+if strict verification accepts it. Existing npm/Docker bytes/receipts are not a
+qualified new-Q bundle. Reacquire/qualify selected stages against unchanged C; preserve coverage,
 soak, platforms, and exact policy-grant scope. Rerun missing/failed required work.
 New P admission, successful FRV, immutable plan, and final verification are mandatory.
 

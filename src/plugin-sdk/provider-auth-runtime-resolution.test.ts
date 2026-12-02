@@ -5,10 +5,7 @@ import { getRuntimeAuthForModel, resolveApiKeyForProvider } from "./provider-aut
 
 const runtime = vi.hoisted(() => ({
   loaded: vi.fn(),
-  provider:
-    vi.fn<
-      typeof import("../plugins/runtime/runtime-model-auth.runtime.js").resolveProviderRuntimeApiKey
-    >(),
+  provider: vi.fn<typeof import("../agents/model-auth-provider.js").resolveApiKeyForProviderCore>(),
   model:
     vi.fn<
       typeof import("../plugins/runtime/runtime-model-auth.runtime.js").getRuntimeAuthForModelCore
@@ -33,7 +30,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it("resolves provider and model auth when runtime code has no physical file", async () => {
+it("keeps provider auth independent of model-runtime initialization without physical files", async () => {
   vi.spyOn(fs, "existsSync").mockReturnValue(false);
   const credential = { apiKey: "test-key", source: "test", mode: "api-key" } as const;
   runtime.provider.mockResolvedValue(credential);
@@ -58,4 +55,19 @@ it("resolves provider and model auth when runtime code has no physical file", as
   expect(runtime.loaded).toHaveBeenCalledOnce();
   expect(runtime.provider).toHaveBeenCalledWith(provider);
   expect(runtime.model).toHaveBeenCalledWith(request);
+});
+
+it.each(["before lookup", "while awaiting import"])("preserves cancellation %s", async (phase) => {
+  const controller = new AbortController();
+  const reason = new Error("provider lookup cancelled");
+  if (phase === "before lookup") {
+    controller.abort(reason);
+  }
+  const lookup = resolveApiKeyForProvider({
+    provider: "test-provider",
+    signal: controller.signal,
+  });
+  controller.abort(reason);
+  await expect(lookup).rejects.toBe(reason);
+  expect(runtime.provider).not.toHaveBeenCalled();
 });

@@ -8,7 +8,7 @@ import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js"
 import { migrateDaemonRuntimePins } from "../../infra/state-migrations.daemon-runtime-pins.js";
 import { readUpdateStateSchemaVersions } from "../../infra/update-candidate-state.js";
 import { readUpdateDatabaseGenerations } from "../../infra/update-database-generations.js";
-import { runUpdateSqliteMigration } from "../../infra/update-doctor-migration-attribution.js";
+import { runUpdateSqliteMigration } from "../../infra/update-doctor-migration-context.js";
 import { createUpdateDoctorDatabaseWriteCapture } from "../../infra/update-doctor-result.js";
 import { completeAgentDeletionJournalInDatabase } from "../../state/agent-deletion-journal.js";
 import { OPENCLAW_AGENT_SCHEMA_VERSION } from "../../state/openclaw-agent-db-contract.js";
@@ -326,14 +326,27 @@ async function makeUnreadable(file: string) {
 const nextSchemas = { ...currentSchemas, agent: OPENCLAW_AGENT_SCHEMA_VERSION + 1 };
 
 it.each([
-  { path: "in-place Git", opened: true, status: "ok", atRisk: true },
+  // A switched release: nothing from the candidate has run before the restart.
+  { path: "Git release", gitRelease: true, opened: false, status: "ok", atRisk: false },
   // Activation failed before the candidate Doctor ran.
-  { path: "package, before Doctor", opened: false, status: "error", atRisk: false },
-  { path: "package, after Doctor", opened: true, status: "ok", atRisk: true },
-  { path: "caller without the fact", opened: undefined, status: "ok", atRisk: true },
+  {
+    path: "package, before Doctor",
+    gitRelease: false,
+    opened: false,
+    status: "error",
+    atRisk: false,
+  },
+  { path: "package, after Doctor", gitRelease: false, opened: true, status: "ok", atRisk: true },
+  {
+    path: "caller without the fact",
+    gitRelease: false,
+    opened: undefined,
+    status: "ok",
+    atRisk: true,
+  },
 ] as const)(
   "an unreadable store is data at risk only after a candidate opened state ($path)",
-  async ({ opened, status, atRisk }) => {
+  async ({ gitRelease, opened, status, atRisk }) => {
     const { env, agentPath, schemaVersions } = await servingAgentStore("update-unreadable-");
     const result = updateResult({ root: candidateRoot, durationMs: 0, status });
     await makeUnreadable(agentPath);
@@ -341,6 +354,7 @@ it.each([
       result,
       schemaVersions,
       candidateSchemaVersions: nextSchemas,
+      gitRelease,
       candidateOpenedState: opened,
       env,
     });
@@ -360,8 +374,36 @@ it.each([
     const warning = result.steps.at(-1);
     expect(warning).toMatchObject({ name: "state-schema-verification", exitCode: 0 });
     expect(warning?.advisory?.message).toMatch(
-      /^State schema check was inconclusive \(.*\)\. No data was changed because no new-version process had opened the state\.$/,
+      status === "ok"
+        ? /^State schema check was inconclusive \(.*\)\. No data was changed because no new-version process had opened the state\. The update continues\.$/
+        : /^State schema check was inconclusive \(.*\)\. No data was changed because no new-version process had opened the state\.$/,
     );
     expect(nextAction ?? "").not.toMatch(/data at risk|Keep the Gateway stopped/);
+  },
+);
+
+it.each([
+  { changed: false, blocked: undefined },
+  { changed: true, blocked: "state-migrated-no-rollback" },
+])(
+  "a Git release allows an older schema at activation and blocks rollback once it moves (changed=$changed)",
+  async ({ changed, blocked }) => {
+    const { env, agentPath, schemaVersions } = await servingAgentStore("update-release-schema-");
+    if (changed) {
+      setSchema(agentPath, OPENCLAW_AGENT_SCHEMA_VERSION + 1);
+    }
+    const result = updateResult({ root: candidateRoot, durationMs: 0 });
+    await expect(
+      inspect({
+        result,
+        schemaVersions,
+        candidateSchemaVersions: nextSchemas,
+        gitRelease: true,
+        candidateOpenedState: false,
+        env,
+      }),
+    ).resolves.toBe(blocked);
+    // The previous Gateway still serves the old schema; no Doctor ran to finish it.
+    expect(result).toMatchObject({ status: "ok", steps: [] });
   },
 );

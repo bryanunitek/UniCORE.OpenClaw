@@ -86,6 +86,9 @@ normal, not a search-completeness warning; refine the query to narrow the result
 search completeness and cold archived transcripts excluded from search have separate status
 messages. Cold transcript history becomes searchable again when its session is opened
 and the history is restored. Search does not restore archived history automatically.
+Cold sessions are excluded as soon as archival commits. Maintenance removes their
+old full-text rows in bounded write transactions and resumes interrupted cleanup
+on a later pass; pending cleanup does not expose archived hits.
 
 ## Index lifecycle
 
@@ -108,6 +111,13 @@ word, phrase, and prefix matching. Its native ranking is engine-local, so scores
 and result order can differ from SQLite. See
 [PostgreSQL search](/reference/database-engines#search-on-postgresql) for extension
 requirements and supported modes.
+
+If a durable transcript search returns no word matches, Chinese, Japanese, and
+Korean terms are retried as literal substrings. Other terms keep their word or
+prefix matching. This retry scans text in the selected scope, so narrow the session
+selection for large histories. Agent recall streams this retry once, retaining only the
+bounded best matches. It finishes the pass even after finding matches because a later
+message may have a newer timestamp. It does not expand word searches that already found hits.
 
 Agent namespace prefixes are literal, including underscores in agent IDs.
 The default-agent PostgreSQL RPC search uses a planner-selective prefix predicate

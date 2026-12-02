@@ -1,4 +1,8 @@
 import type { AgentMessage } from "@openclaw/agent-core";
+import {
+  BACKGROUND_RESULT_PLACEMENT_CUSTOM_TYPE,
+  isPendingBackgroundResultMessage,
+} from "../../../packages/agent-core/src/harness/session/background-result-placement.js";
 import { registerNodeSqliteDisposeCallback } from "../../infra/kysely-sync-cache-state.js";
 import { createSqliteQueryCache } from "../../infra/kysely-sync.js";
 import { sqlPublicationAnchor, type EngineConnection } from "../../infra/sql-connection.js";
@@ -9,7 +13,10 @@ import {
 import { hasUncommittedSqliteWrites } from "../../infra/sqlite-schema-facts.js";
 import { normalizeSessionContextEntryBoundaries } from "./session-entry-navigation.js";
 import { createModelContextPairing } from "./session-model-context-pairing.js";
-import { collectSessionModelContextRequests } from "./session-model-context-read.js";
+import {
+  collectSessionModelContextRequests,
+  collectSessionPendingBackgroundResultRequests,
+} from "./session-model-context-read.js";
 import type { ContextEntry, ModelContextRequest } from "./session-model-context-window.js";
 import {
   scanSessionTranscriptTree,
@@ -29,10 +36,12 @@ export function modelContextPageWriteScope(
   };
 }
 
-type ModelContextNavigationRow = {
+export type ModelContextNavigationRow = {
   entry: ContextEntry;
   bytes: number;
   withoutCheckpointBytes: number;
+  /** Payload needs the JavaScript projection owner; cached with the row across warm reads. */
+  exceptional?: true;
 };
 type NavigationPage = {
   token: string | undefined;
@@ -52,6 +61,7 @@ type NavigationSnapshot = {
   pages: Map<number, NavigationPage>;
   rows: Map<number, ModelContextNavigationRow>;
   requests: ModelContextRequest[];
+  pending: ModelContextRequest[];
   entries: ContextEntry[];
   model?: ContextEntry;
   thinking?: ContextEntry;
@@ -78,7 +88,14 @@ function rowBytes(row: ModelContextNavigationRow, omitCheckpoint: boolean): numb
 }
 
 function rebuildEntries(snapshot: NavigationSnapshot): void {
-  const entries = new Map(snapshot.requests.map(({ entry }) => [entry.seq, entry]));
+  const entries = new Map(
+    [...snapshot.requests, ...snapshot.pending].map(({ entry }) => [entry.seq, entry]),
+  );
+  for (const { placement } of snapshot.requests) {
+    if (placement) {
+      entries.set(placement.seq, placement);
+    }
+  }
   if (snapshot.model) {
     entries.set(snapshot.model.seq, snapshot.model);
   }
@@ -132,6 +149,7 @@ function appendRows(snapshot: NavigationSnapshot, rows: ModelContextNavigationRo
         "label",
         "session_info",
       ].includes(entry.type) ||
+      (entry.type === "custom" && entry.customType === BACKGROUND_RESULT_PLACEMENT_CUSTOM_TYPE) ||
       (entry.type === "custom" &&
         entry.customType === "openclaw.system-prompt" &&
         typeof entry.data === "object" &&
@@ -156,7 +174,9 @@ function appendRows(snapshot: NavigationSnapshot, rows: ModelContextNavigationRo
   for (const [index, entry] of entries.entries()) {
     if (
       entry.type === "model_change" ||
-      (entry.type === "message" && entry.message.role === "assistant")
+      (entry.type === "message" &&
+        entry.message.role === "assistant" &&
+        !isPendingBackgroundResultMessage(entry.message))
     ) {
       snapshot.model = entry;
     }
@@ -165,7 +185,11 @@ function appendRows(snapshot: NavigationSnapshot, rows: ModelContextNavigationRo
     }
     const requests = collectSessionModelContextRequests([entry]);
     snapshot.requests.push(...requests);
-    if (requests.length) {
+    const pending = entry.type === "message" && isPendingBackgroundResultMessage(entry.message);
+    if (pending) {
+      snapshot.pending.push({ entry, omitCheckpoint: false });
+    }
+    if (requests.length || pending) {
       snapshot.rows.set(entry.seq, { ...rows[index]!, entry });
     }
   }
@@ -183,6 +207,13 @@ export function readModelContextNavigationPages(params: {
   through: number;
   anchorId?: string;
   maxEvents?: number;
+  readCompacted?: () =>
+    | {
+        rows: Map<number, ModelContextNavigationRow>;
+        entries: ContextEntry[];
+        observedSeqs: number[];
+      }
+    | undefined;
   readRows: (after: number, through: number) => Iterable<ModelContextNavigationRow>;
 }) {
   const { database, sessionId, generation, through, anchorId, maxEvents, readRows } = params;
@@ -286,35 +317,59 @@ export function readModelContextNavigationPages(params: {
       };
     }
   }
-  // Old anchors, branch/reset/compaction or prompt-series restarts and displaced results need
-  // canonical ancestry once. The resulting compact state serves subsequent ordinary reads.
-  const rows = new Map(Array.from(readRows(-1, through), (row) => [row.entry.seq, row]));
-  const tree = scanSessionTranscriptTree(Array.from(rows.values(), (row) => row.entry));
-  const branch = selectSessionTranscriptTreePathNodes(tree, anchorId ?? tree.leafId).map(
-    ({ entry, parentId }) => {
-      entry.parentId = parentId;
-      return entry;
-    },
-  );
-  const entries = normalizeSessionContextEntryBoundaries(branch, tree.nodes);
-  const anchorFound = anchorId === undefined || tree.byId.has(anchorId);
+  const compacted = params.readCompacted?.();
+  const rows =
+    compacted?.rows ?? new Map(Array.from(readRows(-1, through), (row) => [row.entry.seq, row]));
+  let entries: ContextEntry[];
+  let leafId: string | null;
+  let appendParentId: string | null;
+  let anchorFound: boolean;
+  if (compacted) {
+    entries = compacted.entries;
+    leafId = entries.at(-1)?.id ?? null;
+    // An off-path append parent takes the existing canonical reseed path.
+    appendParentId = leafId;
+    anchorFound = true;
+  } else {
+    // Branch/reset/compaction or prompt restarts need canonical ancestry once.
+    const tree = scanSessionTranscriptTree(Array.from(rows.values(), (row) => row.entry));
+    const branch = selectSessionTranscriptTreePathNodes(tree, anchorId ?? tree.leafId).map(
+      ({ entry, parentId }) => {
+        entry.parentId = parentId;
+        return entry;
+      },
+    );
+    entries = normalizeSessionContextEntryBoundaries(branch, tree.nodes);
+    leafId = tree.leafId;
+    appendParentId = tree.appendParentId;
+    anchorFound = anchorId === undefined || tree.byId.has(anchorId);
+  }
   if (cacheable && anchorFound) {
     const pages = new Map<number, NavigationPage>();
-    for (const seq of rows.keys()) {
+    for (const seq of compacted?.observedSeqs ?? rows.keys()) {
       rememberPage(pages, seq);
     }
+    // Reuse the existing snapshot only with receipts for the entire certified prefix.
+    // Unhosted readers without receipts keep the bounded cold path on later calls.
+    if (compacted && [...pages.values()].some((page) => page.token === undefined)) {
+      return { rows, entries, anchorFound, prepared: undefined };
+    }
     const requests = collectSessionModelContextRequests(entries);
+    const pending = collectSessionPendingBackgroundResultRequests(entries);
     snapshot = {
       sessionId,
       generation,
       through,
       maxEvents,
       anchorId,
-      leafId: anchorId ?? tree.leafId,
-      appendParentId: tree.appendParentId,
+      leafId: anchorId ?? leafId,
+      appendParentId,
       pages,
-      rows: new Map(requests.map(({ entry }) => [entry.seq, rows.get(entry.seq)!])),
+      rows: new Map(
+        [...requests, ...pending].map(({ entry }) => [entry.seq, rows.get(entry.seq)!]),
+      ),
       requests,
+      pending,
       entries: [],
       prefixCount: 0,
       prefixBytes: 0,
@@ -322,7 +377,9 @@ export function readModelContextNavigationPages(params: {
       model: entries.findLast(
         (entry) =>
           entry.type === "model_change" ||
-          (entry.type === "message" && entry.message.role === "assistant"),
+          (entry.type === "message" &&
+            entry.message.role === "assistant" &&
+            !isPendingBackgroundResultMessage(entry.message)),
       ),
       thinking: entries.findLast((entry) => entry.type === "thinking_level_change"),
       pairing: createModelContextPairing(messages(requests), messages(requests.slice(-maxEvents))),

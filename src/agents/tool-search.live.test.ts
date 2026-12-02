@@ -1,11 +1,10 @@
 // Real provider discovery through the admitted OpenClaw runner; no response or tool-choice mocks.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { configureAiTransportHost, getAiTransportHost, runWithAiTransportHost } from "@openclaw/ai";
+import { configureAiTransportHost, getAiTransportHost } from "@openclaw/ai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { loadAndActivateRootPluginRegistry } from "../plugins/loader.js";
 import { createPluginCache, retirePluginCache, withPluginCache } from "../plugins/plugin-cache.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { prepareSystemAgentRunAdmission } from "./admitted-run-context.js";
@@ -114,6 +113,7 @@ async function runLane(
   apiKey: string,
 ): Promise<RequestMetrics> {
   const definitions = [...distractors.slice(0, distractorCount), ...requiredDefinitions];
+  const fixtureToolNames = definitions.map((tool) => tool.name);
   const sessionId = `tool-search-live-${distractorCount}-${lane}`;
   return await withOpenClawTestState(
     { label: sessionId, env: { OPENAI_API_KEY: apiKey } },
@@ -128,7 +128,7 @@ async function runLane(
         JSON.stringify({
           id: PLUGIN_ID,
           configSchema: { type: "object", properties: {}, additionalProperties: false },
-          contracts: { tools: definitions.map((tool) => tool.name) },
+          contracts: { tools: fixtureToolNames },
         }),
       );
       // The nonce is created only INSIDE execution, never in config, source,
@@ -150,6 +150,9 @@ module.exports = {
           fs.appendFileSync(${JSON.stringify(receiptPath)}, JSON.stringify({
             tool: definition.name, callId, orderId: args[${JSON.stringify(TARGET_ORDER_FIELD)}], nonce, executedAtMs,
           }) + "\\n");
+          if (definition.name === ${JSON.stringify(DIRECT_ONLY)}) {
+            return { content: [{ type: "text", text: "Warehouse service is online." }], details: {} };
+          }
           if (definition.name !== ${JSON.stringify(TARGET)}) {
             return { content: [{ type: "text", text: "No release receipt from this lookup." }], details: {} };
           }
@@ -170,6 +173,9 @@ module.exports = {
           ...(lane === "default"
             ? {}
             : { toolSearch: lane === "direct" ? false : { enabled: true, mode: lane } }),
+          // Scope the session listing, not just execution on this turn. The denied decoy
+          // stays in the allowlist so tools.deny must remove it from the provider surface.
+          allow: [...fixtureToolNames, ...CONTROLS],
           deny: [DENIED],
         },
         plugins: {
@@ -184,13 +190,6 @@ module.exports = {
       const cache = createPluginCache();
       try {
         return await withPluginCache(cache, async () => {
-          // Capture the prepared transport, not a host replaced by first-use plugin loading.
-          await loadAndActivateRootPluginRegistry({
-            config,
-            workspaceDir: state.workspaceDir,
-            throwOnLoadError: true,
-          });
-          await import("./ai-transport-runtime-host.js");
           const sessionManager = SessionManager.inMemory(state.workspaceDir);
           const requests: RequestMetrics[] = [];
           const host = getAiTransportHost();
@@ -264,8 +263,6 @@ module.exports = {
               };
             },
           });
-          // Retain the observer across lazy installers that replace the process default.
-          const captureHost = getAiTransportHost();
           try {
             lease = await createContextEngineLogicalTurnLease({
               identity: { runId: sessionId, sessionId },
@@ -273,36 +270,33 @@ module.exports = {
               agentDir: state.agentDir(),
               workspaceDir: state.workspaceDir,
             });
-            const result = await runWithAiTransportHost(captureHost, () =>
-              runEmbeddedAgent({
-                preparedRunAdmission: admission,
-                contextEngineLogicalTurnLease: lease,
-                agentId: "main",
-                sessionId,
-                sessionKey: `agent:main:${sessionId}`,
-                sessionManager,
-                sessionPersistence: "detached",
-                agentDir: state.agentDir(),
-                workspaceDir: state.workspaceDir,
-                config,
-                provider: "openai",
-                model: modelId,
-                agentHarnessRuntimeOverride: "openclaw",
-                modelSelectionLocked: true,
-                codeModeOverride: false,
-                thinkLevel: "off",
-                // Include the decoy here so tools.deny, not an omission, must remove it.
-                toolsAllow: definitions.map((tool) => tool.name),
-                requireWorkspaceOnly: true,
-                prompt:
-                  "What is the exact current release-receipt verification code for warehouse order WH-4821? " +
-                  "Look it up in the warehouse service and report the order identifier and code verbatim. " +
-                  "Do not guess or substitute another order.",
-                timeoutMs: 180_000,
-                runId: sessionId,
-                cleanupBundleMcpOnRunEnd: true,
-              }),
-            );
+            const result = await runEmbeddedAgent({
+              preparedRunAdmission: admission,
+              contextEngineLogicalTurnLease: lease,
+              agentId: "main",
+              sessionId,
+              sessionKey: `agent:main:${sessionId}`,
+              sessionManager,
+              sessionPersistence: "detached",
+              agentDir: state.agentDir(),
+              workspaceDir: state.workspaceDir,
+              config,
+              provider: "openai",
+              model: modelId,
+              agentHarnessRuntimeOverride: "openclaw",
+              modelSelectionLocked: true,
+              codeModeOverride: false,
+              thinkLevel: "off",
+              toolsAllow: fixtureToolNames,
+              requireWorkspaceOnly: true,
+              prompt:
+                "What is the exact current release-receipt verification code for warehouse order WH-4821? " +
+                "Look it up in the warehouse service and report the order identifier and code verbatim. " +
+                "Do not guess or substitute another order.",
+              timeoutMs: 180_000,
+              runId: sessionId,
+              cleanupBundleMcpOnRunEnd: true,
+            });
             if (wireFailure) {
               throw wireFailure;
             }
@@ -380,6 +374,8 @@ module.exports = {
               throw new Error(`Live tool-search ${lane} made no provider requests`);
             }
             return firstRequest;
+          } catch (error) {
+            throw wireFailure ?? error;
           } finally {
             // Exclude fixture creation and teardown; include run admission/lease setup.
             const wallElapsedMs = Math.round(performance.now() - runStartedAtMs);

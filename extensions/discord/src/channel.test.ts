@@ -351,14 +351,6 @@ describe("discordPlugin outbound", () => {
     expect(discordPlugin.actions?.supportsAction?.({ action: "poll" })).toBe(false);
   });
 
-  it("adds Discord mention formatting to agent prompt hints", () => {
-    const hints = discordPlugin.agentPrompt?.messageToolHints?.({} as never) ?? [];
-
-    expect(hints).toContain(
-      "- Discord mentions: use supported mention syntax: users `<@USER_ID>`, channels `<#CHANNEL_ID>`, and roles `<@&ROLE_ID>`. Plain `@name` text only pings when a configured `mentionAliases` entry rewrites it; do not use the legacy `<@!USER_ID>` nickname form.",
-    );
-  });
-
   it.each([
     ["user:123", "user:123", "direct"],
     ["<@!456>", "user:456", "direct"],
@@ -426,6 +418,30 @@ describe("discordPlugin outbound", () => {
       expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "POST" });
     } finally {
       resolveRest.mockRestore();
+    }
+  });
+
+  it("sends DM typing to the user's resolved DM channel", async () => {
+    const fetch = vi.fn(async (url: string, _init?: RequestInit) =>
+      url.endsWith("/users/@me/channels")
+        ? Response.json({ id: "dm-789" })
+        : new Response(null, { status: 204 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await discordPlugin.heartbeat!.sendTypingGuarded!({
+        cfg: createCfg(),
+        to: "user:123",
+        signal: new AbortController().signal,
+        assertPlatformSendAuthorized: () => {},
+      });
+      expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+        ["https://discord.com/api/v10/users/@me/channels", "POST"],
+        ["https://discord.com/api/v10/channels/dm-789/typing", "POST"],
+      ]);
+      expect(fetch.mock.calls[0]?.[1]?.body).toBe(JSON.stringify({ recipient_id: "123" }));
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

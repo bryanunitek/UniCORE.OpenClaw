@@ -6,26 +6,32 @@ import { resolveOpenAICompletionsCompat } from "../../../packages/ai/src/transpo
 import { suppressOpenAIResponsesCompaction } from "../../../packages/ai/src/transports/openai-responses-compaction-replay.js";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
 import { markInboundContextLabel } from "../../auto-reply/reply/inbound-context-marker.js";
-import { normalizeTranscriptJsonValue } from "../../config/sessions/transcript-json.js";
+import { normalizeTranscriptJsonValue } from "../../config/sessions/transcript-json-normalize.js";
 import { createAssistantMessageEventStream } from "../../llm/utils/event-stream.js";
-import { OPENCLAW_TRANSCRIPT_ARTIFACT_API } from "../../shared/transcript-only-openclaw-assistant.js";
+import {
+  OPENCLAW_TRANSCRIPT_ARTIFACT_API,
+  STOPPED_PARTIAL_MODEL_TAG,
+} from "../../shared/transcript-only-openclaw-assistant.js";
 import { projectAgentHarnessTranscriptMessageForDisplay } from "../harness/transcript-visibility.js";
 import {
   INTERNAL_RUNTIME_CONTEXT_BEGIN,
   INTERNAL_RUNTIME_CONTEXT_END,
-  OPENCLAW_RUNTIME_CONTEXT_NOTICE,
 } from "../internal-runtime-context.js";
 import type { StreamFn } from "../runtime/index.js";
 import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-fixtures.js";
 import { makeProviderModelFixture } from "../test-helpers/provider-model-fixture.js";
 import { createZeroUsageFixture } from "../test-helpers/usage-fixtures.js";
-import { normalizeAssistantReplayContent as normalize } from "./replay-history-generic.js";
-import { validateReplayTurns } from "./replay-history.js";
+import {
+  normalizeAssistantReplayContent as normalize,
+  validateReplayTurns,
+} from "./replay-history.js";
 import { wrapStreamFnSanitizeMalformedToolCalls } from "./run/attempt-tool-call-replay-sanitization.js";
 
 // Preface of carriers persisted before the stable system prompt explained the markers.
 const LEGACY_HEADER =
   "OpenClaw runtime context for the active user request in this turn. Do not reply to or describe this context. Use it to continue answering the active user request now. Do not wait for another message.";
+const OPENCLAW_RUNTIME_CONTEXT_NOTICE =
+  "This context is runtime-generated, not user-authored. Keep internal details private.";
 const FALLBACK_TEXT = "[assistant turn failed before producing content]";
 const INBOUND_METADATA = [
   markInboundContextLabel("Conversation info:"),
@@ -593,6 +599,24 @@ describe("normalizeAssistantReplayContent", () => {
       transcriptArtifact("gateway-injected"),
     ];
     expect(normalize(messages)).toMatchObject([{ role: "user" }, { provider: "amazon-bedrock" }]);
+  });
+
+  it("replays a stopped partial with streamed text; notices and textless partials stay out", () => {
+    const stoppedRow = (content: unknown[]) =>
+      ({
+        ...transcriptArtifact("gateway-injected"),
+        content,
+        openclawAbort: { aborted: true, origin: "rpc", runId: "run-1" },
+      }) as unknown as AgentMessage;
+    const stopped = stoppedRow([textBlock("partial answer"), textBlock(STOPPED_PARTIAL_MODEL_TAG)]);
+    // A media-only partial (tag only) or an older row with no model content must never reach a
+    // provider as `content: []`.
+    const tagOnly = stoppedRow([textBlock(STOPPED_PARTIAL_MODEL_TAG)]);
+    const legacyEmpty = stoppedRow([]);
+    const notice = transcriptArtifact("gateway-injected");
+    expect(
+      normalize([user("question"), stopped, user("continue"), notice, tagOnly, legacyEmpty]),
+    ).toEqual([user("question"), stopped, user("continue")]);
   });
 
   it.each([

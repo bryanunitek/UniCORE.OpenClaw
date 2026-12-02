@@ -1,26 +1,18 @@
-// Stand-in for a successor replacing shared state. The baseline has no boot-upgrade
-// tree owner; exercise the same physical replacement as its cache regressions.
-import fs from "node:fs";
+// Stand-in for a successor's boot migration under exclusive shared-state custody.
 import { DatabaseSync } from "node:sqlite";
 
 const [live] = process.argv.slice(2);
 if (!live) {
   throw new Error("Expected the live shared state database path");
 }
-const next = `${live}.successor`;
-const source = new DatabaseSync(live, { readOnly: true });
+const db = new DatabaseSync(live);
 try {
-  source.exec(`VACUUM INTO '${next.replaceAll("'", "''")}'`);
+  db.exec(`
+    PRAGMA locking_mode=EXCLUSIVE;
+    BEGIN EXCLUSIVE;
+    CREATE INDEX successor_boot_update_phase ON update_runs(phase);
+    COMMIT;
+  `);
 } finally {
-  source.close();
+  db.close();
 }
-// Preserve the previous generation and its companions together so neither the
-// successor nor the assertion reader pairs a database with another file's WAL.
-const previous = `${live}.pre-successor`;
-fs.renameSync(live, previous);
-for (const suffix of ["-wal", "-journal", "-shm", ".seal"]) {
-  if (fs.existsSync(`${live}${suffix}`)) {
-    fs.renameSync(`${live}${suffix}`, `${previous}${suffix}`);
-  }
-}
-fs.renameSync(next, live);

@@ -49,6 +49,8 @@ export type QaMockProviderDispatchResult = {
   responsePauseMs?: number;
   /** Holds an accepted SSE stream open with comment keepalives during the pause. */
   responseKeepaliveMs?: number;
+  /** Writes each output-text delta this many milliseconds apart (paced streaming). */
+  deltaIntervalMs?: number;
 };
 
 export type StreamEvent =
@@ -232,7 +234,6 @@ export const QA_STREAMING_PROMPT_RE = /(?:partial|quiet) streaming qa check/i;
 export const QA_FINAL_ONLY_MARKER_STREAMING_PROMPT_RE = /final-only marker streaming qa check/i;
 export const QA_BLOCK_STREAMING_PROMPT_RE = /block streaming qa check/i;
 export const QA_TOOL_PROGRESS_PROMPT_RE = /tool progress( error)? qa check/i;
-export const QA_TOOL_LOOP_GLOBAL_BREAKER_PROMPT_RE = /global tool loop breaker qa check/i;
 export const QA_GROUP_VISIBLE_REPLY_TOOL_PROMPT_RE = /qa group visible reply tool check/i;
 export const QA_GROUP_PROGRESS_THEN_EMPTY_PROMPT_RE = /qa group progress then empty check/i;
 export const QA_MSTEAMS_THREAD_DEDUPE_PROMPT_RE = /qa msteams thread message-tool final dedupe/i;
@@ -350,6 +351,8 @@ export const QA_IMAGE_GENERATION_PROMPT_RE =
 export const QA_REASONING_ONLY_RETRY_NEEDLE =
   "Continue from the current conversation and answer the user's request now";
 export const QA_EMPTY_RESPONSE_RETRY_NEEDLE = "Continue from the current state";
+export const QA_PLAN_COMPLETION_CHECK_PROMPT =
+  "This run’s latest successfully saved plan still has unfinished steps. Before ending, check whether those steps remain required and authorized under the latest user instructions. Continue feasible work from the current transcript; do not repeat completed actions, and reconcile uncertain effects before retrying. If work is complete, reconcile the plan. If user input, approval, an external dependency, or an explicit pause prevents further work, report that concrete limitation; if your previous reply already reported it, end with only NO_REPLY. Do not invent completion or new authority.";
 export const QA_SETTLED_TOOL_TERMINAL_CONTINUATION_NEEDLE =
   "Do not repeat completed tool calls or restart from scratch. Do not call tools in this step.";
 export const QA_SKILL_WORKSHOP_GIF_PROMPT_RE =

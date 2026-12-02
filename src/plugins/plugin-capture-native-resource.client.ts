@@ -17,9 +17,10 @@ import {
   type PluginCaptureResourceRoot,
   type PluginCaptureRootAnnouncement,
 } from "./plugin-capture-native-resource.types.js";
+import { markPluginSourceAcquisitionError } from "./plugin-instance-error.js";
 import type { PluginSourceCaptureStorage } from "./plugin-instance-invocation.types.js";
 import type { PluginNativeCaptureRoot } from "./plugin-native-root.types.js";
-import type { PluginRecoveryCaptureInput } from "./plugin-recovery-source-copy.types.js";
+import type { PluginRecoveryCaptureInput } from "./plugin-recovery-source-copy.js";
 import { subscribePluginNativeLoads } from "./plugin-source-capture-native-loads.js";
 
 export function createPluginCaptureResourceClient(
@@ -88,7 +89,7 @@ export function createPluginCaptureResourceClient(
   const unwrap = (reply: PluginCaptureResourceReply) => {
     if (!reply.ok) {
       const error = decodeNativeWorkerFailure(reply.error);
-      throw error;
+      throw reply.sourceAcquisitionFailure ? markPluginSourceAcquisitionError(error) : error;
     }
     return reply;
   };
@@ -145,7 +146,12 @@ export async function createPluginCaptureOwner(
   const closeWhenReleased = () => {
     if (closing && !roots.size) {
       loaded();
-      closePromise ??= independent.close();
+      closePromise ??= (async () => {
+        await independent.close();
+        // A transferred native root may outlive the preparation pool. Retire only
+        // after the actual independent claim has joined.
+        source.scheduleIdleBrokerRetirement();
+      })();
       return closePromise;
     }
     return Promise.resolve();
@@ -246,11 +252,11 @@ export async function createPluginCaptureOwner(
       return root;
     },
     async copyRecovery(captureId: number, input: PluginRecoveryCaptureInput) {
-      const { root } = await client.request({ type: "recovery", captureId, input });
-      if (!root) {
+      const { root, copiedBytes } = await client.request({ type: "recovery", captureId, input });
+      if (!root || copiedBytes === undefined) {
         throw new Error("Plugin capture owner returned no recovery source");
       }
-      return { root };
+      return { root, copiedBytes };
     },
     releaseSource: (captureId: number) =>
       client.request({ type: "release-source", captureId }).then(() => {}),

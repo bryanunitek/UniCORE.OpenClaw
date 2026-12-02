@@ -319,13 +319,13 @@ export default {
                 : [],
             ),
           );
-          // Sender context is also an output item, but acknowledges no native call.
-          if (current.failedResponses > 0 && acknowledged.size === 0) {
-            current.unacknowledgedRetries++;
-          }
           const pending = Array.from({ length: current.count }, (_, i) => i).filter(
             (i) => !acknowledged.has(`call_${current.id}_${i}`),
           );
+          // Standalone context or another tool output cannot acknowledge this cohort.
+          if (current.failedResponses > 0 && pending.length === current.count) {
+            current.unacknowledgedRetries++;
+          }
           // Retry only missing calls; constructing or sending a response does not prove execution.
           if (pending.length > 0) {
             const native = tools.find(({ tool }) =>
@@ -441,15 +441,9 @@ export default {
               plugins.load = { paths: [pluginDir] };
               plugins.entries = {
                 ...plugins.entries,
-                // Keep the sandbox; isolate policy work from optional loop detection.
                 codex: {
                   enabled: true,
-                  config: {
-                    appServer: {
-                      sandbox: "workspace-write",
-                      loopDetectionPreToolUseRelay: false,
-                    },
-                  },
+                  config: { appServer: { sandbox: "workspace-write" } },
                 },
                 [PLUGIN_ID]: { enabled: true },
               };
